@@ -2,7 +2,7 @@
 
 <img src="docs/figures/langur_logo.png" align="right" width="165" alt="Langur logo" />
 
-[![CI](https://github.com/koensci/langur/actions/workflows/ci.yml/badge.svg)](https://github.com/koensci/langur/actions/workflows/ci.yml)
+[![CI](https://github.com/rustgenomics/langur/actions/workflows/ci.yml/badge.svg)](https://github.com/rustgenomics/langur/actions/workflows/ci.yml)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24615835.svg)](https://doi.org/10.5281/zenodo.24615835)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -19,7 +19,7 @@
 - **Single command, FASTQ to report:** `langur run` executes indexing, optional BAM-free discovery, quantification, covariate-aware differential testing, NMD annotation, and a zero-install Marimo workbook.
 - **Scales to `GENCODE v50` (347,111 transcripts):** Builds a decoy-aware GRCh38 index in **12.6 s / 5.38 GB RAM** (`1.42 GB` `.lidx`, `< 1 ms` `mmap` load) and quantifies 773 M LongBench reads in **5.4 min / 2.1 GB RAM** (**5.4×–11.2× faster** and **12×–32× leaner** than `STAR`-based and `Salmon 2 + SUPPA2` pipelines).
 - **Long-read validated splicing, microexons, and APA:** Recovers unannotated 6–12 bp microexons missed by default 1-pass `STAR` (`55.0%` recall on `1–9 bp`, `94.2%` long-read precision) and tracks 472.9 M PacBio Kinnex + ONT direct RNA reads (`r = 0.902` splicing, `r = 0.750` / `AUPRC = 0.940` APA).
-- **Zero-setup forensic QC & cross-assay kinship (`v1.8.1`):** Run standalone alignment-free, zero-index `langur qc` directly on raw FASTQ/FASTA/stdin streams (**~2.4 s / ~28 MB RSS** on 5 M PE reads) or get automatic built-in forensic QC inside `langur quant` (`2,000` GRCh38 SNPs × `1,067` cell lines: 1,042 DepMap + 15 workhorse lines incl. HeLa/HEK293T/GM12878 + 10 Ewing sarcoma lines, native pure-Rust reference-free contamination MLE analogous to the sequence-only likelihood model of VerifyBamID with no BAM or external dependency, *Mycoplasma*/viral/17-vector screening, sex QC). Outputs feed directly into `langur cohort-qc` for 4-way cross-assay sample-swap detection alongside [Loris](https://github.com/koensci/loris), Spurfowl, and Drongo.
+- **Zero-setup forensic QC & cross-assay kinship (`v1.8.1`):** Run standalone alignment-free, zero-index `langur qc` directly on raw FASTQ/FASTA/stdin streams (**~2.4 s / ~28 MB RSS** on 5 M PE reads) or get automatic built-in forensic QC inside `langur quant` (`2,000` GRCh38 SNPs × `1,067` cell lines: 1,042 DepMap + 15 workhorse lines incl. HeLa/HEK293T/GM12878 + 10 Ewing sarcoma lines, native pure-Rust reference-free contamination MLE analogous to the sequence-only likelihood model of VerifyBamID with no BAM or external dependency, *Mycoplasma*/viral/17-vector screening, sex QC). Outputs feed directly into `langur cohort-qc` for 4-way cross-assay sample-swap detection alongside [Loris](https://github.com/rustgenomics/loris), Spurfowl, and Drongo.
 - **Calibrated cohort statistics & safe pure Rust:** Depth-trended `BB-QLF` (splicing/APA), length-offset `NB-QLF` (DGE), and Student-$t_2$ EB shrinkage achieve **0.00 mean null FPs** (`|ΔΨ| ≥ 0.10`) across 100-donor Geuvadis splits. Built with `#![forbid(unsafe_code)]`, Rust `1.87` MSRV, and zero external runtime dependencies.
 
 ---
@@ -39,7 +39,7 @@ cargo test --workspace   # 210 tests (including 6 proptest suites)
 ./target/release/langur --help
 ```
 
-Prebuilt Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) binaries are attached to [GitHub Releases](https://github.com/koensci/langur/releases). Built-in `zlib-ng` streams `.fq.gz` and SAMv1 BGZF directly in-process.
+Prebuilt Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) binaries are attached to [GitHub Releases](https://github.com/rustgenomics/langur/releases). Built-in `zlib-ng` streams `.fq.gz` and SAMv1 BGZF directly in-process.
 
 ---
 
@@ -197,7 +197,7 @@ ln -s "$(pwd)/.agents/skills/langur" ~/.gemini/config/skills/langur
 
 ## Attribution, Citation & License
 
-- **Companion Tool — [Loris](https://github.com/koensci/loris):** Built on `langur-core`, Loris adds zero-BAM expressed SNV/indel/ITD calling, exon-boundary fusions, WASP-verified ASE/cis-ASTS, and arm-level CNVs, and supports single-pass `--emit-langur-quant` + `--emit-novel-sj`/`--emit-novel-pas`.
+- **Companion Tool — [Loris](https://github.com/rustgenomics/loris):** Built on `langur-core`, Loris adds zero-BAM expressed SNV/indel/ITD calling, exon-boundary fusions, WASP-verified ASE/cis-ASTS, and arm-level CNVs, and supports single-pass `--emit-langur-quant` + `--emit-novel-sj`/`--emit-novel-pas`.
 - **Lineage:** Independent Rust re-architecture building on the Contiguous Splice Graph framework pioneered by **Tim Sterne-Weiler** and colleagues in **Whippet** (*Molecular Cell*, 2018), alongside independent implementations of methods from Salmon, edgeR, DESeq2, and MAJIQ. See **[Whippet2-turbo](https://github.com/koensci/Whippet2.jl)** ([DOI: 10.5281/zenodo.24519354](https://doi.org/10.5281/zenodo.24519354)) for the companion Julia 1.9 baseline.
 - **AI-Assisted Development:** Google's Gemini models were used via Google Antigravity in implementing, optimizing, and testing the `langur` codebase and benchmarks.
 - **Citation:** *Langur* (`v1.7.6`), Zenodo: https://doi.org/10.5281/zenodo.24615835.

@@ -10,8 +10,8 @@ version = "1.8.1"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
-repository = "https://github.com/koensci/langur"
-documentation = "https://github.com/koensci/langur#readme"
+repository = "https://github.com/rustgenomics/langur"
+documentation = "https://github.com/rustgenomics/langur#readme"
 keywords = ["bioinformatics", "rna-seq", "splicing", "apa", "genomics"]
 
 [workspace.dependencies]
