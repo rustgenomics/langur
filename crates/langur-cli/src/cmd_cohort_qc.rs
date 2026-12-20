@@ -10,7 +10,7 @@ pub struct CohortQcArgs {
     #[arg(short = 'i', long = "inputs", num_args = 1.., required = true)]
     pub inputs: Vec<PathBuf>,
 
-    /// Output prefix for <out>.cohort_qc.tsv, <out>.cohort_kinship.tsv, and <out>.cohort_swaps.tsv
+    /// Output prefix for `<out>.cohort_qc.tsv`, `<out>.cohort_kinship.tsv`, and `<out>.cohort_swaps.tsv`
     #[arg(short = 'o', long = "out")]
     pub out: PathBuf,
 

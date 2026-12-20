@@ -31,7 +31,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run the complete end-to-end RNA-seq pipeline (index -> [discover] -> quant -> delta -> annotate -> report)
+    /// Run the complete end-to-end RNA-seq pipeline (`index -> [discover] -> quant -> delta -> annotate -> report`)
     Run(cmd_run::RunArgs),
 
     /// Build a zero-copy mmap-able splice-graph + minimizer + selective-decoy index (.lidx)
@@ -52,7 +52,7 @@ enum Commands {
     /// Biological consequence annotation (ORF, frameshift, 50-nt EJC NMD-PTC) for differential splicing events
     Annotate(cmd_annotate::AnnotateArgs),
 
-    /// Generate a self-contained PEP 723 Marimo reactive multi-modal report (.py) from <out>.manifest.json
+    /// Generate a self-contained PEP 723 Marimo reactive multi-modal report (.py) from `<out>.manifest.json`
     Report(cmd_report::ReportArgs),
 
     /// Fast, alignment-free, zero-index forensic QC on raw FASTQ/FASTA streams (cell-line auth, contamination, Mycoplasma/viral/vector screen, sex QC, and cohort-qc .fp_sites.tsv.gz)

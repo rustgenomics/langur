@@ -30,7 +30,7 @@ pub struct QcArgs {
     #[arg(short = 'd', long = "db")]
     pub db: Option<PathBuf>,
 
-    /// Output file prefix (writes <out>.qc.tsv, <out>.fp_sites.tsv.gz, <out>.fingerprint.tsv, <out>.microbial.tsv)
+    /// Output file prefix (writes `<out>.qc.tsv`, `<out>.fp_sites.tsv.gz`, `<out>.fingerprint.tsv`, `<out>.microbial.tsv`)
     #[arg(short = 'o', long = "out", required = true)]
     pub out: PathBuf,
 

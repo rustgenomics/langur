@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 #[derive(Args)]
 pub struct ReportArgs {
-    /// Path to <out>.manifest.json emitted by `langur delta` (and optionally updated by `langur annotate`)
+    /// Path to `<out>.manifest.json` emitted by `langur delta` (and optionally updated by `langur annotate`)
     pub manifest: PathBuf,
 
     /// Output Marimo reactive notebook path (.py)

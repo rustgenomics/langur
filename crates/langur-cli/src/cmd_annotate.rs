@@ -14,11 +14,11 @@ pub struct AnnotateArgs {
     #[arg(short = 'f', long = "fasta")]
     pub fasta: PathBuf,
 
-    /// Input differential splicing table (<out>.diff.gz) or Langur manifest (<out>.manifest.json)
+    /// Input differential splicing table (`<out>.diff.gz`) or Langur manifest (`<out>.manifest.json`)
     #[arg(short = 'i', long = "input")]
     pub input: PathBuf,
 
-    /// Output annotated differential table (e.g. <out>.annotated.diff.gz; gzipped if ending in .gz)
+    /// Output annotated differential table (e.g. `<out>.annotated.diff.gz`; gzipped if ending in .gz)
     #[arg(short = 'o', long = "out")]
     pub out: PathBuf,
 
@@ -26,7 +26,7 @@ pub struct AnnotateArgs {
     #[arg(long = "ejc-dist", default_value_t = 50)]
     pub ejc_dist: usize,
 
-    /// Optional sibling differential gene expression table (<out>.dge.diff.gz) to append
+    /// Optional sibling differential gene expression table (`<out>.dge.diff.gz`) to append
     /// DGE_Log2FC, DGE_Pvalue, DGE_FDR, and event-level Splicing × DGE Mechanism_Tag columns
     #[arg(long = "dge")]
     pub dge: Option<PathBuf>,

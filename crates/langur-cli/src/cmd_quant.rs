@@ -34,11 +34,11 @@ pub struct QuantArgs {
     #[arg(short = 'o', long = "out", help_heading = "Inputs & Outputs")]
     pub out: Option<PathBuf>,
 
-    /// Batch manifest CSV/TSV (sample,r1[,r2][,out_prefix][,metadata...]; loads index once)
+    /// Batch manifest CSV/TSV (`sample,r1[,r2][,out_prefix][,metadata...]`; loads index once)
     #[arg(long = "batch", help_heading = "Inputs & Outputs")]
     pub batch: Option<PathBuf>,
 
-    /// Output path for cohort-wide QC table in --batch mode (default: <out_dir>/cohort_qc.tsv or <manifest_dir>/cohort_qc.tsv)
+    /// Output path for cohort-wide QC table in --batch mode (default: `<out_dir>/cohort_qc.tsv` or `<manifest_dir>/cohort_qc.tsv`)
     #[arg(long = "qc-out", help_heading = "Inputs & Outputs")]
     pub qc_out: Option<PathBuf>,
 
@@ -68,7 +68,7 @@ pub struct QuantArgs {
     #[arg(long = "pair-same-strand", help_heading = "Library")]
     pub pair_same_strand: bool,
 
-    /// Input <R1> is interleaved paired-end FASTQ/FASTA (R1/R2 alternating; pass '-' to stream from stdin)
+    /// Input `<R1>` is interleaved paired-end FASTQ/FASTA (R1/R2 alternating; pass '-' to stream from stdin)
     #[arg(long = "interleaved", help_heading = "Library")]
     pub interleaved: bool,
 
@@ -92,7 +92,7 @@ pub struct QuantArgs {
     #[arg(long = "circ", help_heading = "Modalities")]
     pub circ: bool,
 
-    /// Disable Alternative Polyadenylation (APA) quantification (enabled by default; emits <out>.apa.gz)
+    /// Disable Alternative Polyadenylation (APA) quantification (enabled by default; emits `<out>.apa.gz`)
     #[arg(long = "no-apa", conflicts_with_all = ["apa", "pas"], help_heading = "Modalities")]
     pub no_apa: bool,
 

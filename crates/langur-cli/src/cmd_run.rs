@@ -107,7 +107,7 @@ pub struct RunArgs {
     #[arg(long = "no-adapter-rescue", help_heading = "Library & Report")]
     pub no_adapter_rescue: bool,
 
-    /// Skip generating the interactive Marimo report (<out-dir>/langur_report.py)
+    /// Skip generating the interactive Marimo report (`<out-dir>/langur_report.py`)
     #[arg(long = "no-report", help_heading = "Library & Report")]
     pub no_report: bool,
 

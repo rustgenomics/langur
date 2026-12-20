@@ -32,7 +32,7 @@ pub struct DeltaArgs {
     #[arg(long = "file-col", help_heading = "Design & Inputs")]
     pub file_col: Option<String>,
 
-    /// Replicates for Group A — comma-delimited paths/basenames or pattern matching *<pat>*.psi* (2-group mode)
+    /// Replicates for Group A — comma-delimited paths/basenames or pattern matching `*<pat>*.psi*` (2-group mode)
     #[arg(short = 'a', long = "a", help_heading = "Design & Inputs")]
     pub a: Option<String>,
 
@@ -48,11 +48,11 @@ pub struct DeltaArgs {
     #[arg(short = 'x', long = "index", help_heading = "Design & Inputs")]
     pub index: Option<PathBuf>,
 
-    /// Optional cohort_qc.tsv path to link in <out>.manifest.json (auto-linked when --design is cohort_qc.tsv)
+    /// Optional cohort_qc.tsv path to link in `<out>.manifest.json` (auto-linked when --design is cohort_qc.tsv)
     #[arg(long = "qc", help_heading = "Design & Inputs")]
     pub qc: Option<PathBuf>,
 
-    /// Output file prefix (writes <out>.diff.gz and <out>.manifest.json)
+    /// Output file prefix (writes `<out>.diff.gz` and `<out>.manifest.json`)
     #[arg(short = 'o', long = "out", default_value = "./output", help_heading = "Outputs")]
     pub out: PathBuf,
 
@@ -60,23 +60,23 @@ pub struct DeltaArgs {
     #[arg(long = "all", conflicts_with_all = ["dge_only", "apa_only"], help_heading = "Modalities")]
     pub all: bool,
 
-    /// Run NB-QLF differential gene expression alongside splicing using sibling .gene.tpm.gz files (<out>.dge.diff.gz)
+    /// Run NB-QLF differential gene expression alongside splicing using sibling .gene.tpm.gz files (`<out>.dge.diff.gz`)
     #[arg(long = "dge", conflicts_with_all = ["dge_only", "apa_only"], help_heading = "Modalities")]
     pub dge: bool,
 
-    /// Run NB-QLF differential gene expression only (skip splicing .diff.gz; writes <out>.dge.diff.gz)
+    /// Run NB-QLF differential gene expression only (skip splicing .diff.gz; writes `<out>.dge.diff.gz`)
     #[arg(long = "dge-only", conflicts_with_all = ["dge", "all", "apa", "apa_only"], help_heading = "Modalities")]
     pub dge_only: bool,
 
-    /// Run BB-QLF differential Alternative Polyadenylation alongside splicing using sibling .apa.gz files (<out>.apa.diff.gz)
+    /// Run BB-QLF differential Alternative Polyadenylation alongside splicing using sibling .apa.gz files (`<out>.apa.diff.gz`)
     #[arg(long = "apa", conflicts_with_all = ["dge_only", "apa_only"], help_heading = "Modalities")]
     pub apa: bool,
 
-    /// Run BB-QLF differential Alternative Polyadenylation only (skip splicing/DGE; writes <out>.apa.diff.gz)
+    /// Run BB-QLF differential Alternative Polyadenylation only (skip splicing/DGE; writes `<out>.apa.diff.gz`)
     #[arg(long = "apa-only", conflicts_with_all = ["apa", "dge", "dge_only", "gene_summary", "all"], help_heading = "Modalities")]
     pub apa_only: bool,
 
-    /// Write companion gene-level Simes differential splicing summary (<out>.gene.diff.gz)
+    /// Write companion gene-level Simes differential splicing summary (`<out>.gene.diff.gz`)
     #[arg(long = "gene-summary", conflicts_with_all = ["dge_only", "apa_only"], help_heading = "Modalities")]
     pub gene_summary: bool,
 

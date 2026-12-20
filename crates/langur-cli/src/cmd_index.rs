@@ -15,7 +15,7 @@ pub struct IndexArgs {
     #[arg(long = "gtf", help_heading = "Inputs & Outputs")]
     pub gtf: PathBuf,
 
-    /// Output index prefix (writes <prefix>.lidx, .exons.tsv.gz, and .paths.tsv.gz)
+    /// Output index prefix (writes `<prefix>.lidx`, `.exons.tsv.gz`, and `.paths.tsv.gz`)
     #[arg(short = 'x', long = "index", default_value = "langur_graph", help_heading = "Inputs & Outputs")]
     pub index: PathBuf,
 

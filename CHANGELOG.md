@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.8.2
+
+Syncs **[`genomics-core 0.3.1`](https://crates.io/crates/genomics-core)**, **[`genomics-qc 0.3.1`](https://crates.io/crates/genomics-qc)**, and **[`genomics-anno 0.3.1`](https://crates.io/crates/genomics-anno)** across `langur quant`, `langur qc`, and `langur cohort-qc`:
+* **Zero-external-file 4,000-SNP × 1,067-cell-line + 35-taxon built-in QC:** Doubles the embedded GRCh38 DepMap/CCLE authentication panel to **4,000 SNPs × 1,067 cell lines** and expands the built-in microbial/viral/cross-species screen to **35 taxa + 17 PerturbAtlas vector cassettes** out of the box.
+* **`SV40`/`Ad5` `Immortalization_Vector` separation:** Separates immortalization vectors from oncogenic/contaminant viral hits.
+* **Shallow-chromatin `cohort-qc` hardening & extended reference-free contamination MLE:** Improves low-depth cross-assay kinship robustness (`langur`/`loris`/`spurfowl`/`drongo`) and extends pure-Rust reference-free contamination estimation.
+
+---
+
 ## v1.8.1
 
 Syncs **[`genomics-core 0.2.1`](https://crates.io/crates/genomics-core)**, **[`genomics-qc 0.2.1`](https://crates.io/crates/genomics-qc)**, and **[`genomics-anno 0.2.1`](https://crates.io/crates/genomics-anno)**, expanding the zero-setup built-in GRCh38 forensic panel to **2,000 SNPs × 1,067 cell lines** (1,042 DepMap + 15 workhorse lines incl. HeLa/HEK293T/GM12878 + 10 Ewing sarcoma lines) across `langur quant`, `langur qc`, and `langur cohort-qc`.
