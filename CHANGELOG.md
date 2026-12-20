@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.8.3
+
+Syncs **[`genomics-core 0.3.3`](https://crates.io/crates/genomics-core)**, **[`genomics-qc 0.3.3`](https://crates.io/crates/genomics-qc)**, and **[`genomics-anno 0.3.3`](https://crates.io/crates/genomics-anno)** across `langur quant`, `langur qc`, and `langur cohort-qc`:
+* **Two-stage aneuploidy-safe `Contam_Alpha` Beta-Binomial MLE:** Eliminates `>25%` saturation/dip in reference-free contamination estimation on aneuploid tumor lines while remaining accurate across the full `0–50%` range.
+* **Near-50/50 2-line mixture rescue & `top_matches` deduplication:** Resolves balanced two-line mixtures cleanly without duplicate candidate entries.
+* **Trace-regime (`<3%`) minor-line Bonferroni specificity gate:** Eliminates spurious trace minor-line false positives while preserving true low-level cross-contamination sensitivity.
+
+---
+
 ## v1.8.2
 
 Syncs **[`genomics-core 0.3.1`](https://crates.io/crates/genomics-core)**, **[`genomics-qc 0.3.1`](https://crates.io/crates/genomics-qc)**, and **[`genomics-anno 0.3.1`](https://crates.io/crates/genomics-anno)** across `langur quant`, `langur qc`, and `langur cohort-qc`:
