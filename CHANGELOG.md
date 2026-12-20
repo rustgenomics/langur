@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.8.4
+
+Syncs **[`genomics-core 0.4.0`](https://crates.io/crates/genomics-core)**, **[`genomics-qc 0.4.0`](https://crates.io/crates/genomics-qc)**, and **[`genomics-anno 0.4.0`](https://crates.io/crates/genomics-anno)** across `langur quant`, `langur qc`, and `langur cohort-qc`:
+* **Expanded 8,000-SNP × 1,069-cell-line built-in panel:** Doubles the zero-external-file GRCh38 fingerprint panel (`+2,900` ENCODE cCRE/DHS open-chromatin SNPs + `+1,100` GENCODE v50 exon/3'-UTR SNPs) and adds `WTC11` and `GM23338`/`PGP1` reference iPSC lines.
+* **>350× faster 2-line mixture solver & 50:50 `Contam_Alpha` fixes:** Accelerates mixture deconvolution while improving balanced 50:50 mixture estimation and unifying `Contam_Status` (`"Insufficient"` at `< 15` sites).
+* **Lossless grey-zone `.fp_sites.tsv.gz` & 4-bitvector `cohort-qc` with donor clusters:** Preserves grey-zone allele evidence across assays and accelerates cross-assay `langur cohort-qc` with automatic donor-cluster grouping.
+
+---
+
 ## v1.8.3
 
 Syncs **[`genomics-core 0.3.3`](https://crates.io/crates/genomics-core)**, **[`genomics-qc 0.3.3`](https://crates.io/crates/genomics-qc)**, and **[`genomics-anno 0.3.3`](https://crates.io/crates/genomics-anno)** across `langur quant`, `langur qc`, and `langur cohort-qc`:
