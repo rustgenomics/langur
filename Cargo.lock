@@ -474,9 +474,9 @@ dependencies = [
 
 [[package]]
 name = "genomics-anno"
-version = "0.4.2"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00b896bec41f55387779bfb99513b63e87ac246b294e26ff72c80068e917b5c4"
+checksum = "d6d8008037b7f0864585f71942ffb6b1ad25bbe6f603c56c8adb5b450f18bd29"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -490,9 +490,9 @@ dependencies = [
 
 [[package]]
 name = "genomics-core"
-version = "0.4.2"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7825945c138816f61018c2a117cfecff51610a666f7a20d0b87f23a22ee46a7b"
+checksum = "b7143a6edfc6f49506e2cc68c63d58574ccf165c724fa333278c9bdfe5cd40a7"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -507,9 +507,9 @@ dependencies = [
 
 [[package]]
 name = "genomics-qc"
-version = "0.4.2"
+version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7196094d5ff8a409c1795f7032db26fc62d2536d676d3ff90ea40da2c2d83ca5"
+checksum = "dadda5c7c6c4cf8551502457e8f147e27dd5d31f0972bc640204e417a5fdaf45"
 dependencies = [
  "bytemuck",
  "crc32fast",
@@ -617,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "langur"
-version = "1.8.5"
+version = "1.8.6"
 dependencies = [
  "clap",
  "flate2",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "langur-core"
-version = "1.8.5"
+version = "1.8.6"
 dependencies = [
  "bytemuck",
  "crc32fast",

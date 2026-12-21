@@ -28,8 +28,9 @@ use crate::quant::{
     build_apa_index, compute_junction_complexity, compute_sample_qc_precomputed,
     quantify_all_apa, record_paired_apa, record_single_apa, route_multimappers_to_stage2_owned,
     sanitize_tsv_cell, write_apa_gz_with_compression, write_cohort_qc_tsv, ApaConfig,
-    ApaHexamerStrand, ApaIndex, ApaQcSignal, CohortQcRow, ForensicDb, QuantShard, SampleCounts,
-    SampleQcMetrics, VbemCcGraph, VbemConfig, WeightedEc, FORENSIC_QC_HEADERS, RESERVED_QC_HEADERS,
+    ApaHexamerStrand, ApaIndex, ApaQcSignal, CohortQcRow, ForensicAccum, ForensicDb, QuantShard,
+    SampleCounts, SampleQcMetrics, VbemCcGraph, VbemConfig, WeightedEc, FORENSIC_QC_HEADERS,
+    RESERVED_QC_HEADERS,
 };
 use flate2::Compression;
 use genomics_anno::ann::MmapAnn;
@@ -1011,20 +1012,22 @@ fn stream_chunks_into_merger<T, FNext, FLen, FAdap, FProbe, FProc, FRec>(
     state: &mut StreamState<'_>,
     tx_merge: &mpsc::Sender<MergedWaveMsg>,
     wave_gate: &Arc<InFlightGate>,
+    forensic_db: Option<&ForensicDb<'_>>,
     mut next_chunk: FNext,
     chunk_len: FLen,
     probe_adapters: FAdap,
     probe_strand: FProbe,
     process_chunk: FProc,
     recycle_chunk: FRec,
-) -> Option<LangurError>
+) -> (Option<LangurError>, Option<ForensicAccum>)
 where
     T: Send,
     FNext: FnMut() -> Option<Result<T>>,
     FLen: Fn(&T) -> usize,
     FAdap: Fn(&[T], &QuantConfig, Option<[u8; 12]>, usize) -> AdapterProfile,
     FProbe: Fn(&[T], &QuantConfig, usize) -> (StrandMode, u64, u64, Option<[u8; 12]>),
-    FProc: Fn(&T, &QuantConfig, Option<&[f64]>, &mut AlignScratch) -> ShardResult + Sync,
+    FProc: Fn(&T, &QuantConfig, Option<&[f64]>, &mut AlignScratch, Option<&mut ForensicAccum>) -> ShardResult
+        + Sync,
     FRec: Fn(T) + Sync,
 {
     let chunks_per_wave = state.chunks_per_wave;
@@ -1046,7 +1049,7 @@ where
                     for item in initial_buf {
                         recycle_chunk(item);
                     }
-                    return Some(e);
+                    return (Some(e), None);
                 }
                 None => {
                     initial_eof = true;
@@ -1055,7 +1058,7 @@ where
             }
         }
         if initial_buf.is_empty() {
-            return None;
+            return (None, None);
         }
         if need_adapter_probe {
             let prev_r1 = state.active_cfg.align.adapter_profile.detected_r1;
@@ -1081,7 +1084,7 @@ where
                             for item in initial_buf {
                                 recycle_chunk(item);
                             }
-                            return Some(e);
+                            return (Some(e), None);
                         }
                         None => {
                             initial_eof = true;
@@ -1177,6 +1180,7 @@ where
 
     if state.n_threads <= 1 {
         let mut scratch = AlignScratch::new(&wave_cfg.align);
+        let mut forensic_acc = forensic_db.map(ForensicDb::new_accum);
         let mut wave_id = 0usize;
         loop {
             let mut tree = WaveTree::new(chunks_per_wave);
@@ -1191,14 +1195,15 @@ where
             for slot in 0..chunks_per_wave {
                 let item = match pull() {
                     Some(Ok(it)) => it,
-                    Some(Err(e)) => return Some(e),
+                    Some(Err(e)) => return (Some(e), None),
                     None => {
                         hit_eof = true;
                         break;
                     }
                 };
                 let pw_slice = state.locked_primer.as_deref().map(|v| v.as_slice());
-                let res = process_chunk(&item, wave_cfg, pw_slice, &mut scratch);
+                let res =
+                    process_chunk(&item, wave_cfg, pw_slice, &mut scratch, forensic_acc.as_mut());
                 recycle_chunk(item);
                 if let Some(ref mut pa) = primer_accum {
                     if !res.0.bias.primer_fore.is_empty() {
@@ -1289,10 +1294,11 @@ where
                 break;
             }
         }
-        return None;
+        return (None, forensic_acc);
     }
 
-    let scratch_pool: Mutex<Vec<AlignScratch>> = Mutex::new(Vec::with_capacity(state.n_threads));
+    let scratch_pool: Mutex<Vec<(AlignScratch, Option<ForensicAccum>)>> =
+        Mutex::new(Vec::with_capacity(state.n_threads + 1));
     let gate = InFlightGate::new(state.max_in_flight);
     let in_rayon_pool = rayon::current_thread_index().is_some();
     let merge_closed = AtomicBool::new(false);
@@ -1377,18 +1383,27 @@ where
                         panicked: worker_panicked_ref,
                         released: false,
                     };
-                    let mut scratch = scratch_pool_ref
+                    let (mut scratch, mut forensic_acc) = scratch_pool_ref
                         .lock()
                         .unwrap()
                         .pop()
-                        .unwrap_or_else(|| AlignScratch::new(&wave_cfg.align));
+                        .unwrap_or_else(|| {
+                            (
+                                AlignScratch::new(&wave_cfg.align),
+                                forensic_db.map(ForensicDb::new_accum),
+                            )
+                        });
                     let res = process_ref(
                         &item,
                         wave_cfg,
                         pw_task.as_deref().map(|v| v.as_slice()),
                         &mut scratch,
+                        forensic_acc.as_mut(),
                     );
-                    scratch_pool_ref.lock().unwrap().push(scratch);
+                    scratch_pool_ref
+                        .lock()
+                        .unwrap()
+                        .push((scratch, forensic_acc));
                     recycle_ref(item);
 
                     if let Some((ref pm, ref pcv)) = wctx_task.primer {
@@ -1490,7 +1505,26 @@ where
         }
     });
 
-    wave_err
+    // Merge the <= (n_threads + 1) persistent worker-local ForensicAccums ONCE at EOF
+    // (all SiteCounts & MicrobialAccum fields are strictly commutative/associative -> bit-identical
+    // across `-t 1`, `-t 4`, `-t 8`, `-t 16` with zero per-chunk allocation or merger-thread stall).
+    let mut merged_forensic: Option<ForensicAccum> = None;
+    if wave_err.is_none() && forensic_db.is_some() {
+        for (_, f_opt) in scratch_pool
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            if let Some(acc) = f_opt {
+                if let Some(ref mut dst) = merged_forensic {
+                    dst.merge_from(acc);
+                } else {
+                    merged_forensic = Some(acc);
+                }
+            }
+        }
+    }
+
+    (wave_err, merged_forensic)
 }
 
 /// Run complete end-to-end short-read quantification for one sample against an open `MmapIndex`.
@@ -1545,13 +1579,45 @@ fn quantify_sample_inner(
         }
     }
 
-    let owned_ann = match (prebuilt_forensic, cfg.db_path.as_ref()) {
-        (None, Some(db_path)) => {
-            let ann = MmapAnn::open(db_path)?;
-            Some(ann)
+    let want_ann = prebuilt_forensic.is_none() && cfg.db_path.is_some();
+    let want_builtin = prebuilt_forensic.is_none() && cfg.db_path.is_none() && cfg.enable_builtin_qc;
+    let want_apa = cfg.apa.enabled && prebuilt_apa.is_none();
+
+    let (owned_ann, owned_builtin_forensic, owned_apa) = if rayon::current_num_threads() > 1
+        && want_apa
+        && (want_ann || want_builtin)
+    {
+        if want_builtin {
+            let (fdb, apa_res) = rayon::join(
+                || ForensicDb::from_builtin(idx),
+                || build_apa_index(idx, &cfg.apa),
+            );
+            (None, Some(fdb), Some(apa_res?))
+        } else {
+            let db_path = cfg.db_path.as_ref().expect("want_ann implies db_path");
+            let (ann_res, apa_res) =
+                rayon::join(|| MmapAnn::open(db_path), || build_apa_index(idx, &cfg.apa));
+            (Some(ann_res?), None, Some(apa_res?))
         }
-        _ => None,
+    } else {
+        let ann = if want_ann {
+            Some(MmapAnn::open(cfg.db_path.as_ref().unwrap())?)
+        } else {
+            None
+        };
+        let fdb = if want_builtin {
+            Some(ForensicDb::from_builtin(idx))
+        } else {
+            None
+        };
+        let apa = if want_apa {
+            Some(build_apa_index(idx, &cfg.apa)?)
+        } else {
+            None
+        };
+        (ann, fdb, apa)
     };
+
     let owned_forensic = if let Some(ref ann) = owned_ann {
         let fdb = ForensicDb::build(idx, ann);
         eprintln!(
@@ -1563,8 +1629,7 @@ fn quantify_sample_inner(
             fdb.num_microbial_taxa(),
         );
         Some(fdb)
-    } else if prebuilt_forensic.is_none() && cfg.enable_builtin_qc {
-        let fdb = ForensicDb::from_builtin(idx);
+    } else if let Some(fdb) = owned_builtin_forensic {
         eprintln!(
             "langur quant: built-in forensic QC active ({} GRCh38 FP SNPs across {} genes, {} DepMap cell lines, {} microbial/viral taxa + 17 vectors; disable with --no-qc)",
             fdb.num_fp_snps(),
@@ -1578,18 +1643,14 @@ fn quantify_sample_inner(
     };
     let forensic_ref: Option<&ForensicDb<'_>> = prebuilt_forensic.or(owned_forensic.as_ref());
 
-    let owned_apa = if cfg.apa.enabled && prebuilt_apa.is_none() {
-        let a = build_apa_index(idx, &cfg.apa)?;
+    if let Some(ref a) = owned_apa {
         eprintln!(
             "langur quant: APA index built ({} multi-PAS genes, {} raw PAS, {} internal-priming masked)",
             a.genes.len(),
             a.total_raw_pas,
             a.masked_priming_pas,
         );
-        Some(a)
-    } else {
-        None
-    };
+    }
     let apa_ref: Option<&ApaIndex> = if cfg.apa.enabled {
         prebuilt_apa.or(owned_apa.as_ref())
     } else {
@@ -1725,10 +1786,11 @@ fn quantify_sample_inner(
             max_in_flight,
             is_paired: true,
         };
-        let wave_err = stream_chunks_into_merger(
+        let (wave_err, merged_forensic) = stream_chunks_into_merger(
             &mut stream_state,
             &tx_merge,
             &wave_gate,
+            forensic_ref,
             || match &source {
                 PairedReaderSource::Interleaved { rx, .. } => rx.recv().ok(),
                 PairedReaderSource::Separate { rx1, rx2, .. } => {
@@ -1760,8 +1822,18 @@ fn quantify_sample_inner(
                 probe_wave0_adapters_pe(wave, qcfg.align.pair_is_rc, limit)
             },
             |wave, qcfg, limit| probe_strand_paired_with_limit(idx, wave, qcfg, limit),
-            |(c1, c2), qcfg, pw, scratch| {
-                process_paired_chunk(idx, c1, c2, qcfg, pw, apa_ref, forensic_ref, scratch)
+            |(c1, c2), qcfg, pw, scratch, forensic_acc| {
+                process_paired_chunk(
+                    idx,
+                    c1,
+                    c2,
+                    qcfg,
+                    pw,
+                    apa_ref,
+                    forensic_ref,
+                    forensic_acc,
+                    scratch,
+                )
             },
             |(c1, c2)| {
                 let _ = tx_free1.try_send(c1);
@@ -1794,7 +1866,10 @@ fn quantify_sample_inner(
         if let Some(e) = wave_err {
             return Err(e);
         }
-        let (merged_sc, out_h) = merger_res?;
+        let (mut merged_sc, out_h) = merger_res?;
+        if let Some(f_acc) = merged_forensic {
+            merged_sc.forensic = Some(Box::new(f_acc));
+        }
         sample_counts = merged_sc;
         stdout_handle = out_h;
     } else {
@@ -1824,16 +1899,26 @@ fn quantify_sample_inner(
             max_in_flight,
             is_paired: false,
         };
-        let wave_err = stream_chunks_into_merger(
+        let (wave_err, merged_forensic) = stream_chunks_into_merger(
             &mut stream_state,
             &tx_merge,
             &wave_gate,
+            forensic_ref,
             || rx1.recv().ok(),
             FastqChunk::len,
             |wave, _qcfg, se_kmer, limit| probe_wave0_adapters_se(wave, se_kmer, limit),
             |wave, qcfg, limit| probe_strand_single_with_limit(idx, wave, qcfg, limit),
-            |chunk, qcfg, pw, scratch| {
-                process_single_chunk(idx, chunk, qcfg, pw, apa_ref, forensic_ref, scratch)
+            |chunk, qcfg, pw, scratch, forensic_acc| {
+                process_single_chunk(
+                    idx,
+                    chunk,
+                    qcfg,
+                    pw,
+                    apa_ref,
+                    forensic_ref,
+                    forensic_acc,
+                    scratch,
+                )
             },
             |chunk| {
                 let _ = tx_free.try_send(chunk);
@@ -1852,7 +1937,10 @@ fn quantify_sample_inner(
         if let Some(e) = wave_err {
             return Err(e);
         }
-        let (merged_sc, out_h) = merger_res?;
+        let (mut merged_sc, out_h) = merger_res?;
+        if let Some(f_acc) = merged_forensic {
+            merged_sc.forensic = Some(Box::new(f_acc));
+        }
         sample_counts = merged_sc;
         stdout_handle = out_h;
     }
@@ -2641,13 +2729,11 @@ fn process_single_chunk(
     locked_primer: Option<&[f64]>,
     apa_idx: Option<&ApaIndex>,
     forensic_db: Option<&ForensicDb<'_>>,
+    mut forensic_acc: Option<&mut ForensicAccum>,
     scratch: &mut AlignScratch,
 ) -> (QuantShard, Vec<String>) {
     let mut shard =
         QuantShard::with_chunk_hint(locked_primer.is_some() || !cfg.bias_correct, chunk.len());
-    if let Some(fdb) = forensic_db {
-        shard.forensic = Some(Box::new(fdb.new_accum()));
-    }
     let mut sam_lines = Vec::new();
 
     for i in 0..chunk.len() {
@@ -2668,10 +2754,8 @@ fn process_single_chunk(
             &mut shard,
             sam_ctx,
         );
-        if let Some(fdb) = forensic_db {
-            if let Some(ref mut acc) = shard.forensic {
-                fdb.observe_single(idx, &outcome, seq, acc);
-            }
+        if let (Some(fdb), Some(acc)) = (forensic_db, forensic_acc.as_deref_mut()) {
+            fdb.observe_single(idx, &outcome, seq, acc);
         }
     }
 
@@ -2860,13 +2944,11 @@ fn process_paired_chunk(
     locked_primer: Option<&[f64]>,
     apa_idx: Option<&ApaIndex>,
     forensic_db: Option<&ForensicDb<'_>>,
+    mut forensic_acc: Option<&mut ForensicAccum>,
     scratch: &mut AlignScratch,
 ) -> (QuantShard, Vec<String>) {
     let mut shard =
         QuantShard::with_chunk_hint(locked_primer.is_some() || !cfg.bias_correct, c1.len());
-    if let Some(fdb) = forensic_db {
-        shard.forensic = Some(Box::new(fdb.new_accum()));
-    }
     let mut sam_lines = Vec::new();
 
     for i in 0..c1.len() {
@@ -2889,10 +2971,8 @@ fn process_paired_chunk(
             &mut shard,
             sam_ctx,
         );
-        if let Some(fdb) = forensic_db {
-            if let Some(ref mut acc) = shard.forensic {
-                fdb.observe_paired(idx, &outcome, s1, s2, acc);
-            }
+        if let (Some(fdb), Some(acc)) = (forensic_db, forensic_acc.as_deref_mut()) {
+            fdb.observe_paired(idx, &outcome, s1, s2, acc);
         }
     }
 
@@ -3273,23 +3353,50 @@ pub fn quantify_batch_manifest_with_qc(
         let _ = std::fs::remove_file(&probe);
     }
 
-    let batch_apa = if base_cfg.apa.enabled {
-        let a = build_apa_index(idx, &base_cfg.apa)?;
+    let want_batch_ann = base_cfg.db_path.is_some();
+    let want_batch_builtin = base_cfg.db_path.is_none() && base_cfg.enable_builtin_qc;
+    let (batch_apa, batch_ann, batch_builtin_forensic) =
+        if rayon::current_num_threads() > 1 && base_cfg.apa.enabled && (want_batch_ann || want_batch_builtin)
+        {
+            if want_batch_builtin {
+                let (apa_res, fdb) = rayon::join(
+                    || build_apa_index(idx, &base_cfg.apa),
+                    || ForensicDb::from_builtin(idx),
+                );
+                (Some(apa_res?), None, Some(fdb))
+            } else {
+                let db_path = base_cfg.db_path.as_ref().unwrap();
+                let (apa_res, ann_res) =
+                    rayon::join(|| build_apa_index(idx, &base_cfg.apa), || MmapAnn::open(db_path));
+                (Some(apa_res?), Some(ann_res?), None)
+            }
+        } else {
+            let apa = if base_cfg.apa.enabled {
+                Some(build_apa_index(idx, &base_cfg.apa)?)
+            } else {
+                None
+            };
+            let ann = match base_cfg.db_path.as_ref() {
+                Some(db_path) => Some(MmapAnn::open(db_path)?),
+                None => None,
+            };
+            let fdb = if want_batch_builtin {
+                Some(ForensicDb::from_builtin(idx))
+            } else {
+                None
+            };
+            (apa, ann, fdb)
+        };
+
+    if let Some(ref a) = batch_apa {
         eprintln!(
             "langur quant --batch: APA index built once ({} multi-PAS genes, {} raw PAS, {} internal-priming masked)",
             a.genes.len(),
             a.total_raw_pas,
             a.masked_priming_pas,
         );
-        Some(a)
-    } else {
-        None
-    };
+    }
 
-    let batch_ann = match base_cfg.db_path.as_ref() {
-        Some(db_path) => Some(MmapAnn::open(db_path)?),
-        None => None,
-    };
     let batch_forensic = if let Some(ref ann) = batch_ann {
         let fdb = ForensicDb::build(idx, ann);
         eprintln!(
@@ -3301,8 +3408,7 @@ pub fn quantify_batch_manifest_with_qc(
             fdb.num_microbial_taxa(),
         );
         Some(fdb)
-    } else if base_cfg.enable_builtin_qc {
-        let fdb = ForensicDb::from_builtin(idx);
+    } else if let Some(fdb) = batch_builtin_forensic {
         eprintln!(
             "langur quant --batch: built-in forensic QC active once ({} GRCh38 FP SNPs across {} genes, {} DepMap cell lines, {} microbial/viral taxa + 17 vectors; disable with --no-qc)",
             fdb.num_fp_snps(),

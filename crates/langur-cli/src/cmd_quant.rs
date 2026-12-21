@@ -251,7 +251,24 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
             PathBuf::from(format!("{s}.lidx"))
         }
     };
-    let idx = MmapIndex::open(&idx_path)?;
+    let idx = if !args.no_qc && args.db.is_none() && rayon::current_num_threads() > 1 {
+        let (idx_res, _) = rayon::join(
+            || MmapIndex::open(&idx_path),
+            || {
+                rayon::join(
+                    || {
+                        let _ = genomics_qc::fingerprint::builtin_depmap_panel();
+                    },
+                    || {
+                        let _ = genomics_qc::microbial::builtin_microbial_screen();
+                    },
+                )
+            },
+        );
+        idx_res?
+    } else {
+        MmapIndex::open(&idx_path)?
+    };
     eprintln!(
         "langur quant: loaded {} in {:.2} ms ({} genes, {} transcripts, {} decoys)",
         idx_path.display(),

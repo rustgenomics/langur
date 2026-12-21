@@ -303,31 +303,18 @@ impl FpSiteLookup {
             let Some(c_sites) = by_chrom.get(cbare) else {
                 continue;
             };
-            let nodes = idx.gene_nodes(gid as u32);
-            if nodes.is_empty() {
-                continue;
-            }
-            let mut min_pos = u32::MAX;
-            let mut max_pos = 0u32;
-            for nd in nodes {
-                if nd.len == 0 {
-                    continue;
-                }
-                let s = nd.genomic_coord;
-                let e = nd.genomic_coord.saturating_add(nd.len - 1);
-                if s < min_pos {
-                    min_pos = s;
-                }
-                if e > max_pos {
-                    max_pos = e;
-                }
-            }
-            if min_pos > max_pos {
+            let min_pos = gene.genomic_start;
+            let max_pos = gene.genomic_end;
+            if min_pos == 0 || min_pos > max_pos {
                 continue;
             }
             let lo = c_sites.partition_point(|s| s.pos < min_pos);
             let hi = c_sites.partition_point(|s| s.pos <= max_pos);
             if lo >= hi {
+                continue;
+            }
+            let nodes = idx.gene_nodes(gid as u32);
+            if nodes.is_empty() {
                 continue;
             }
 
@@ -565,8 +552,11 @@ impl<'a> ForensicDb<'a> {
     /// GRCh38 DepMap/CCLE panel (8,000 SNPs × 1,069 cell lines) and built-in
     /// microbial/viral/cross-species/vector screen (35 taxa + 17 PerturbAtlas vector cassettes).
     pub fn from_builtin(idx: &MmapIndex) -> Self {
-        let fp_panel = builtin_depmap_panel();
-        let microbial = builtin_microbial_screen();
+        let (fp_panel, microbial) = if rayon::current_num_threads() > 1 {
+            rayon::join(builtin_depmap_panel, builtin_microbial_screen)
+        } else {
+            (builtin_depmap_panel(), builtin_microbial_screen())
+        };
         let fp_lookup = FpSiteLookup::from_owned_panel(idx, fp_panel);
         Self {
             source: ForensicSource::Builtin {

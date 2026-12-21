@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.8.6
+
+Cuts built-in forensic `+QC` wall-time overhead by **6.2×** (`+2.78 s → +0.45 s` / `+3.1%` wall, **`+1.38%`** CPU instructions, `~0 MB` Max RSS delta on 10M PE GM12878 at `-t 8`, 100% `-t 1 == -t 4 == -t 8` SHA-256 bit-identical) and bumps minimum `genomics-rs` dependencies to **`0.4.3`**:
+* **Persistent worker-local `ForensicAccum` pooling (`io/pipeline.rs`):** Eliminates per-chunk `128 KB` + `87`-`FxHashSet` `ForensicAccum` allocation and single-threaded `merger` merging by reusing `<= n_threads + 1` worker-local accumulators across all waves and folding once at EOF.
+* **Overlapped startup & `97.3%` gene pre-filter (`cmd_quant.rs`, `io/pipeline.rs`, `quant/forensic.rs`):** Overlaps `MmapIndex::open` with concurrent `builtin_depmap_panel()` / `builtin_microbial_screen()` `OnceLock` warm-up, overlaps `ForensicDb` construction with `build_apa_index` via `rayon::join`, and pre-filters `FpSiteLookup::build_from_by_chrom` by `gene.genomic_start..=gene.genomic_end` (skipping node scans on `97.3%` of GENCODE v50 genes).
+* **`genomics-rs 0.4.3` sync:** Pulls in `genomics-qc 0.4.3`'s `73.7×` faster `solve_mixture_top2` (`write` `+QC` overhead dropped from `+0.85 s → +0.005 s`) and `2.93×` faster fused `screen_unmapped_pair`.
+
+---
+
 ## v1.8.5
 
 Fixes a reproducible `f64::clamp` panic in `langur quant` on real RNA-seq samples when a retained-intron (`RI`) event receives tiny fractional VBEM counts (`total_reads.max(n_eff_var) < 0.25`), hardens all dynamic/float `.clamp(...)` call sites across the workspace, and refreshes `Cargo.lock` to **`genomics-rs 0.4.2`**:
