@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.8.5
+
+Fixes a reproducible `f64::clamp` panic in `langur quant` on real RNA-seq samples when a retained-intron (`RI`) event receives tiny fractional VBEM counts (`total_reads.max(n_eff_var) < 0.25`), hardens all dynamic/float `.clamp(...)` call sites across the workspace, and refreshes `Cargo.lock` to **`genomics-rs 0.4.2`**:
+* **Fixed `RI` delta-method CI effective-depth clamp panic (`events/psi.rs`):** Guards the upper bound `(total_reads.max(n_eff_var) * 4.0).max(1.0)` and `n_delta.is_finite()` when computing `ci_eff_n` on retained-intron events with sub-quarter fractional read support (reproduced on `SRR29682486` / MCF7); added permanent regression test `test_ri_tiny_fractional_counts_never_panic_on_clamp`.
+* **Workspace-wide `.clamp(...)` audit & hardening (`events/psi.rs`, `events/gibbs.rs`, `align/paired.rs`, `delta/dge.rs`):** Hardened all remaining dynamic/NaN-reachable clamp bounds (`max_span.max(1.0)`, `binomial_continuous` NaN guard, `max_frag_len.max(1)`, finite `gene_med`, `n_samp.max(1)`).
+* **`genomics-rs 0.4.2` lockfile refresh:** Picks up `genomics-core`, `genomics-qc`, and `genomics-anno` `0.4.2` in `Cargo.lock`.
+
+---
+
 ## v1.8.4
 
 Syncs **[`genomics-core 0.4.0`](https://crates.io/crates/genomics-core)**, **[`genomics-qc 0.4.0`](https://crates.io/crates/genomics-qc)**, and **[`genomics-anno 0.4.0`](https://crates.io/crates/genomics-anno)** across `langur quant`, `langur qc`, and `langur cohort-qc`:

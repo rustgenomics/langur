@@ -3082,7 +3082,7 @@ pub(crate) fn compute_pair_fragment_length_with_flens(
         {
             return None;
         }
-        let flen = len_5p.saturating_add(len_3p).clamp(1, max_frag_len);
+        let flen = len_5p.saturating_add(len_3p).clamp(1, max_frag_len.max(1));
         return Some((flen, compat_txs, SmallVec::new()));
     }
 

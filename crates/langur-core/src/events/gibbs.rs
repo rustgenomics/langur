@@ -1642,14 +1642,15 @@ impl EventRng {
         let mu = n * p;
         let q = 1.0 - p;
         let mu_comp = n * q;
+        let hi = if n.is_finite() { n.max(0.0) } else { 0.0 };
         if mu >= 10.0 && mu_comp >= 10.0 {
             let sd = (mu * q).sqrt();
-            (mu + sd * self.normal()).clamp(0.0, n)
+            (mu + sd * self.normal()).clamp(0.0, hi)
         } else if mu < 10.0 {
-            (self.poisson_small(mu) as f64).min(n)
+            (self.poisson_small(mu) as f64).min(hi)
         } else {
-            let comp = (self.poisson_small(mu_comp) as f64).min(n);
-            (n - comp).max(0.0)
+            let comp = (self.poisson_small(mu_comp) as f64).min(hi);
+            (hi - comp).max(0.0)
         }
     }
 
@@ -1659,7 +1660,7 @@ impl EventRng {
     /// - For `n > 50`: Normal approximation when `min(n*p, n*(1-p)) >= 10`, otherwise exact Knuth Poisson
     ///   on the rare side (`n*p` or `n*(1-p)`), clamped strictly to `[0.0, n]`.
     fn binomial_continuous(&mut self, n: f64, p: f64) -> f64 {
-        if n <= 0.0 || p <= 0.0 {
+        if !n.is_finite() || !p.is_finite() || n <= 0.0 || p <= 0.0 {
             return 0.0;
         }
         if p >= 1.0 {

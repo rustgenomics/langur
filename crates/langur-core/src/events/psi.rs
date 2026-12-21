@@ -896,7 +896,7 @@ pub fn edge_effective_length_with_jncs(
         cv.min(max_side_v)
     };
 
-    let avail = (lu + lv - rlen + 1.0).clamp(1.0, max_span);
+    let avail = (lu + lv - rlen + 1.0).clamp(1.0, max_span.max(1.0));
     (avail / ref_span).max(0.15)
 }
 
@@ -1965,7 +1965,17 @@ fn quantify_spliced_node_with_body(
         let c_inc = (n_inc_eff + ri_body_cnt).max(1.0);
         let c_exc = spanning_val.max(1.0);
         let n_delta = 1.0 / (psi * (1.0 - psi) * (1.0 / c_inc + 1.0 / c_exc));
-        n_delta.clamp(1.0, total_reads.max(n_eff_var) * 4.0)
+        let hi_raw = total_reads.max(n_eff_var) * 4.0;
+        let hi = if hi_raw.is_finite() {
+            hi_raw.max(1.0)
+        } else {
+            1.0
+        };
+        if n_delta.is_finite() {
+            n_delta.clamp(1.0, hi)
+        } else {
+            hi
+        }
     } else {
         n_eff_var
     };
@@ -3881,5 +3891,109 @@ mod tests {
             "5'-IPA asymmetric bleed with sparse body must stay calibrated (<0.12), got {:?}",
             ev_bleed.psi
         );
+    }
+
+    #[test]
+    fn test_ri_tiny_fractional_counts_never_panic_on_clamp() {
+        use crate::graph::EdgeType;
+        use crate::index::{GeneRecord, StrRef};
+
+        // Regression for SRR29682486 / MCF7 panic in v1.8.4:
+        // When an RI event receives tiny fractional VBEM counts (total_reads.max(n_eff_var) < 0.25,
+        // e.g. ~0.0169 => upper bound 4 * 0.0169 = 0.0676 < 1.0), `f64::clamp(1.0, hi)` must never
+        // panic with `min > max`.
+        let mk_node = |coord: u32, len: u32, l: EdgeType, r: EdgeType| NodeRecord {
+            gene_seq_offset: 0,
+            genomic_coord: coord,
+            len,
+            acceptor_flank_2bit: 0,
+            donor_flank_2bit: 0,
+            edges_packed: l.as_u8() | (r.as_u8() << 4),
+            splice_meta: 0,
+            acceptor_flank_len: 0,
+            donor_flank_len: 0,
+        };
+        let gene = GeneRecord {
+            gene_id: StrRef { offset: 0, len: 0 },
+            gene_name: StrRef { offset: 0, len: 0 },
+            seq_offset: 0,
+            chrom_id: 0,
+            genomic_start: 1001,
+            genomic_end: 2400,
+            seq_len: 1400,
+            node_offset: 0,
+            num_nodes: 3,
+            tx_offset: 0,
+            num_tx: 2,
+            anno_jnc_offset: 0,
+            num_anno_jnc: 1,
+            mean_tx_len: 900.0,
+            flags: GeneRecord::FLAG_POS_STRAND,
+        };
+        let nodes = vec![
+            mk_node(1001, 200, EdgeType::SL, EdgeType::LL),
+            mk_node(1201, 1000, EdgeType::LL, EdgeType::RR),
+            mk_node(2201, 200, EdgeType::RR, EdgeType::RS),
+        ];
+        let cfg = EventConfig {
+            mean_read_len: 150.0,
+            mean_frag_len: Some(250.0),
+            min_anno_overhang: 4,
+            min_overhang: 8,
+            ..Default::default()
+        };
+
+        // Exact crash neighborhood (~0.0169 total reads -> 4 * 0.0169 = 0.0676 < 1.0)
+        // plus ultra-tiny fractional VBEM weights.
+        for &(bnd_l, bnd_r, body, skip) in &[
+            (0.0040, 0.0040, 0.0049, 0.0040),
+            (0.0080, 0.0000, 0.0009, 0.0080),
+            (1e-5, 1e-5, 1e-4, 1e-5),
+            (1e-9, 0.0, 0.0, 1e-9),
+        ] {
+            let mut edges = Vec::new();
+            if bnd_l > 0.0 {
+                edges.push(PathEdge {
+                    src: 0,
+                    dst: 1,
+                    count: bnd_l,
+                    eff_len: 1.0,
+                });
+            }
+            if bnd_r > 0.0 {
+                edges.push(PathEdge {
+                    src: 1,
+                    dst: 2,
+                    count: bnd_r,
+                    eff_len: 1.0,
+                });
+            }
+            edges.push(PathEdge {
+                src: 0,
+                dst: 2,
+                count: skip,
+                eff_len: 1.0,
+            });
+            let max_e = bnd_l.max(bnd_r).max(skip);
+            let ev = quantify_spliced_node_with_body(
+                0,
+                &gene,
+                &nodes,
+                &edges,
+                max_e,
+                1,
+                EdgeMotif::RI,
+                body,
+                0.0,
+                &cfg,
+            );
+            let psi = ev.psi.expect("finite PSI for non-zero fractional RI");
+            let lo = ev.ci_lo.expect("finite ci_lo");
+            let hi = ev.ci_hi.expect("finite ci_hi");
+            let iv = ev.inf_var.expect("finite inf_var");
+            assert!(psi.is_finite() && (0.0..=1.0).contains(&psi), "psi={psi}");
+            assert!(lo.is_finite() && hi.is_finite() && lo <= hi, "lo={lo} hi={hi}");
+            assert!(iv.is_finite() && iv >= 0.0, "iv={iv}");
+        }
     }
 }

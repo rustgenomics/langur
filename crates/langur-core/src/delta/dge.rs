@@ -428,7 +428,12 @@ pub fn read_gene_tpm_cohort(paths: &[PathBuf]) -> Result<DgeCohortData> {
             }
             continue;
         }
-        let gene_med = median_in_place(&mut obs_vals).max(1e-6);
+        let gene_med_raw = median_in_place(&mut obs_vals);
+        let gene_med = if gene_med_raw.is_finite() {
+            gene_med_raw.max(1e-6)
+        } else {
+            1.0
+        };
         let mut log_sum = 0.0;
         for j in 0..n_samples {
             if l_rel[row_off + j] <= 0.0 {
@@ -875,7 +880,7 @@ pub fn fit_dge_cohort(
         ));
     }
     let test_scale = col_scales.last().copied().unwrap_or(1.0);
-    let min_s = opts.min_samples.clamp(1, n_samp);
+    let min_s = opts.min_samples.clamp(1, n_samp.max(1));
 
     // Pre-screen expressed genes (condition-blind filter matching `edgeR::filterByExpr`)
     let mut is_expressed = vec![false; n_genes];
