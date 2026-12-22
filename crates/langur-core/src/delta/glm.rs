@@ -955,7 +955,7 @@ pub fn fit_glm_cohort(
             };
             let s0_sq = ql.eval_s0_sq(ln_ns[i]);
             let d0 = ql.df_prior;
-            let (s2_post, d0_eff) = if is_poly[i] && d_res > 0 && s2.is_finite() {
+            let (s2_post, df_denom) = if is_poly[i] && d_res > 0 && s2.is_finite() {
                 let d_res_f = d_res as f64;
                 let mut d0_cur = d0;
                 if s2 > s0_sq && d0 > 0.0 && d0.is_finite() {
@@ -968,14 +968,13 @@ pub fn fit_glm_cohort(
                 // (guards high-depth small-N null exons with accidentally tiny `s2` against
                 // 2x F-statistic inflation while preserving Phipson-Smyth upper-tail protection).
                 let post = ((d0_cur * s0_sq + d_res_f * s2) / (d0_cur + d_res_f)).max(s0_sq);
-                (post, d0_cur)
+                (post, d0_cur + d_res_f)
             } else {
                 (s0_sq, d0)
             };
 
             let s2_safe = s2_post.max(1e-12);
             let lrt_ql = res.lrt / s2_safe;
-            let df_denom = (d_res as f64) + d0_eff;
             res.lrt = lrt_ql;
             if res.se.is_finite() {
                 res.se *= s2_safe.sqrt();
@@ -1211,7 +1210,14 @@ pub fn process_psi_files_glm_full(
     } else {
         None
     };
-    let posteriors = if opts.eb_posterior {
+    let max_df = results
+        .iter()
+        .filter(|r| r.tested)
+        .map(|r| r.df)
+        .max()
+        .unwrap_or(design.test_cols.len());
+    let has_finite_dpsi = results.iter().any(|r| r.tested && r.delta_psi.is_finite());
+    let posteriors = if opts.eb_posterior && max_df == 1 && has_finite_dpsi {
         let is_poly = is_poly_opt.as_deref().expect("is_poly computed");
         let (posts, sp_eff, utr_eff_opt) = compute_eb_posteriors(
             &events,
@@ -1246,6 +1252,12 @@ pub fn process_psi_files_glm_full(
         }
         Some(posts)
     } else {
+        if opts.eb_posterior {
+            eprintln!(
+                "  EB effect posterior skipped (requires 1-df contrast with finite DeltaPsi; max_df={})",
+                max_df
+            );
+        }
         None
     };
     output_diff_glm_with_posteriors(
@@ -1565,5 +1577,174 @@ mod tests {
             is_continuous_test: false,
         };
         assert!(!is_interaction_with_tested_col(&manual_utf8, 1, 2));
+    }
+
+    #[test]
+    fn test_eb_posterior_gated_on_omnibus_and_interaction_and_nonpoly_df_denom() {
+        use crate::delta::design::build_design_from_table_with_exts;
+        use flate2::read::MultiGzDecoder;
+        use std::io::{BufRead, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let hdr = "Gene\tNode\tCoord\tStrand\tType\tPsi\tCI_Width\tCI_Lo,Hi\tTotal_Reads\tComplexity\tEntropy\tInc_Paths\tExc_Paths\tEdges\tInf_Var\n";
+        let write_psi = |name: &str, psis: &[f64]| {
+            let mut s = String::from(hdr);
+            for (i, &p) in psis.iter().enumerate() {
+                s.push_str(&format!(
+                    "G{i:02}\t1\tchr1:{}-{}\t+\tCE\t{p:.5}\t0.10\t0.1,0.9\t100.0\tK1\t0.50\t1-2:0.5\t1-3:0.5\t1-2:50.0\t0.002\n",
+                    i * 100 + 1,
+                    i * 100 + 50
+                ));
+            }
+            let p = dir.path().join(name);
+            std::fs::write(&p, s).unwrap();
+            p
+        };
+
+        // 1. Omnibus df = 2 (~ group with 3 levels) + eb_posterior = true must omit 5 EB columns!
+        let mut tsv = String::from("sample\tfile\tgroup\n");
+        for (idx, (grp, base)) in [
+            ("G0", 0.20),
+            ("G0", 0.22),
+            ("G1", 0.50),
+            ("G1", 0.52),
+            ("G2", 0.80),
+            ("G2", 0.78),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let psis: Vec<f64> = (0..10).map(|i| (base + 0.002 * i as f64).min(0.95)).collect();
+            let fp = write_psi(&format!("omni_{idx}.psi"), &psis);
+            tsv.push_str(&format!("s{idx}\t{}\t{grp}\n", fp.display()));
+        }
+        let omni_design_p = dir.path().join("omni.tsv");
+        std::fs::write(&omni_design_p, tsv).unwrap();
+        let omni_design = build_design_from_table_with_exts(
+            &omni_design_p,
+            "~ group",
+            "group",
+            dir.path(),
+            "file",
+            &[".psi"],
+        )
+        .unwrap();
+        let omni_out = dir.path().join("omni.diff.gz");
+        let opts = GlmOptions {
+            eb_posterior: true,
+            ..Default::default()
+        };
+        process_psi_files_glm_full(&omni_out, &omni_design, &opts, None, None).unwrap();
+        let omni_lines: Vec<String> =
+            BufReader::new(MultiGzDecoder::new(std::fs::File::open(&omni_out).unwrap()))
+                .lines()
+                .map(|l| l.unwrap())
+                .collect();
+        assert!(
+            !omni_lines[0].contains("Post_DeltaPsi"),
+            "omnibus df>=2 must not emit all-NA EB columns: {}",
+            omni_lines[0]
+        );
+        assert_eq!(omni_lines[0].split('\t').count(), omni_lines[1].split('\t').count());
+
+        // 2. 1-df interaction (~ batch * condition testing batch:condition, DeltaPsi=NA) + eb_posterior = true:
+        let mut tsv_ix = String::from("sample\tfile\tbatch\tcondition\n");
+        for (idx, (b, c, base)) in [
+            ("B0", "ctrl", 0.20),
+            ("B0", "ctrl", 0.22),
+            ("B0", "trt", 0.21),
+            ("B0", "trt", 0.19),
+            ("B1", "ctrl", 0.20),
+            ("B1", "ctrl", 0.22),
+            ("B1", "trt", 0.80),
+            ("B1", "trt", 0.82),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let psis: Vec<f64> = (0..10).map(|i| (base + 0.002 * i as f64).min(0.95)).collect();
+            let fp = write_psi(&format!("ix_{idx}.psi"), &psis);
+            tsv_ix.push_str(&format!("ix{idx}\t{}\t{b}\t{c}\n", fp.display()));
+        }
+        let ix_design_p = dir.path().join("ix.tsv");
+        std::fs::write(&ix_design_p, tsv_ix).unwrap();
+        let ix_design = build_design_from_table_with_exts(
+            &ix_design_p,
+            "~ batch * condition",
+            "batch:condition",
+            dir.path(),
+            "file",
+            &[".psi"],
+        )
+        .unwrap();
+        let ix_out = dir.path().join("ix.diff.gz");
+        process_psi_files_glm_full(&ix_out, &ix_design, &opts, None, None).unwrap();
+        let ix_lines: Vec<String> =
+            BufReader::new(MultiGzDecoder::new(std::fs::File::open(&ix_out).unwrap()))
+                .lines()
+                .map(|l| l.unwrap())
+                .collect();
+        assert!(
+            !ix_lines[0].contains("Post_DeltaPsi"),
+            "1-df interaction with DeltaPsi=NA must not emit all-NA EB columns: {}",
+            ix_lines[0]
+        );
+        assert_eq!(ix_lines[0].split('\t').count(), ix_lines[1].split('\t').count());
+
+        // 3. LA-P2-1: Non-polymorphic event uses prior `d0` directly as `df_denom` (NOT `d0 + d_res`).
+        let a_f: Vec<std::path::PathBuf> = (0..3).map(|i| std::path::PathBuf::from(format!("a{i}"))).collect();
+        let b_f: Vec<std::path::PathBuf> = (0..3).map(|i| std::path::PathBuf::from(format!("b{i}"))).collect();
+        let d2 = crate::delta::design::build_two_group_design(a_f, b_f, "A", "B").unwrap();
+        let mut evs = Vec::new();
+        // 30 polymorphic events to fit a valid QL prior with finite d0
+        for i in 0..30usize {
+            let jitter = (i as f64 % 5.0) * 0.03;
+            evs.push(GlmEventData {
+                gene: format!("P{i}"),
+                node: "1".into(),
+                coord: format!("chr1:{}-{}", i * 100 + 1, i * 100 + 50),
+                strand: "+".into(),
+                etype: "CE".into(),
+                complexity: 1,
+                entropy: 0.5,
+                valid_idx: (0..6).collect(),
+                psi: vec![0.40 + jitter, 0.55 - jitter, 0.45 + jitter, 0.42 + jitter, 0.52 - jitter, 0.48 + jitter],
+                eff_reads: vec![100.0; 6],
+                samp_a: 3,
+                samp_b: 3,
+                mean_reads_a: 100.0,
+                mean_reads_b: 100.0,
+            });
+        }
+        // Event 30: strictly non-polymorphic (`min_psi >= 0.985`, `max_psi - min_psi <= 0.015`, `is_poly == false`)
+        // with small non-zero LRT between A (0.988) and B (0.996) and d_res = 4.
+        evs.push(GlmEventData {
+            gene: "NONPOLY".into(),
+            node: "1".into(),
+            coord: "chr1:9001-9050".into(),
+            strand: "+".into(),
+            etype: "CE".into(),
+            complexity: 1,
+            entropy: 0.05,
+            valid_idx: (0..6).collect(),
+            psi: vec![0.988, 0.989, 0.987, 0.996, 0.997, 0.995],
+            eff_reads: vec![200.0; 6],
+            samp_a: 3,
+            samp_b: 3,
+            mean_reads_a: 200.0,
+            mean_reads_b: 200.0,
+        });
+        assert!(!is_polymorphic_event(&evs[30]));
+        let (res, _, prior) = fit_glm_cohort(&evs, &d2, &GlmOptions::default());
+        let r_np = &res[30];
+        assert!(r_np.tested && prior.df_prior.is_finite() && prior.df_prior > 0.0);
+        let expected_p = f_dist_sf(r_np.lrt, 1.0, prior.df_prior);
+        assert!(
+            (r_np.pvalue - expected_p).abs() <= 1e-12 * expected_p.max(1.0),
+            "non-polymorphic event must use df_denom=d0 ({:.4}), got p={:.6e} vs expected {:.6e}",
+            prior.df_prior,
+            r_np.pvalue,
+            expected_p
+        );
     }
 }

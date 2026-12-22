@@ -81,7 +81,7 @@ pub fn reduce_graph(edges: &[PathEdge], max_it: usize, max_iso: usize) -> Vec<Re
         return Vec::new();
     }
 
-    let base_edges: Vec<ReducedPath> = edges
+    let raw_edges: Vec<ReducedPath> = edges
         .iter()
         .map(|e| ReducedPath {
             nodes: if e.src <= e.dst {
@@ -94,6 +94,54 @@ pub fn reduce_graph(edges: &[PathEdge], max_it: usize, max_iso: usize) -> Vec<Re
             psi: 0.0,
         })
         .collect();
+
+    // Contract maximal strictly-increasing degree-(1,1) linear chains (`u -> v -> w` where `v` has
+    // in-degree 1 with `u < v` and out-degree 1 with `v < w`) in O(|E|) before iterative expansion.
+    // This prevents TTN/NEB-scale >64-exon linear skips from shattering against `max_it` while
+    // preserving exact path node sets, summed counts, and summed effective lengths.
+    let mut raw_by_src: FxHashMap<u16, Vec<usize>> = FxHashMap::default();
+    let mut raw_by_dst: FxHashMap<u16, Vec<usize>> = FxHashMap::default();
+    for (ei, e) in raw_edges.iter().enumerate() {
+        raw_by_src.entry(e.first()).or_default().push(ei);
+        raw_by_dst.entry(e.last()).or_default().push(ei);
+    }
+    let is_chain_internal = |v: u16| -> bool {
+        match (raw_by_dst.get(&v), raw_by_src.get(&v)) {
+            (Some(inc), Some(out)) if inc.len() == 1 && out.len() == 1 => {
+                raw_edges[inc[0]].first() < v && v < raw_edges[out[0]].last()
+            }
+            _ => false,
+        }
+    };
+    let mut base_edges: Vec<ReducedPath> = Vec::with_capacity(raw_edges.len());
+    for (ei, e) in raw_edges.iter().enumerate() {
+        if is_chain_internal(e.first()) {
+            continue;
+        }
+        if e.first() < e.last() && is_chain_internal(e.last()) {
+            let mut nodes = vec![e.first(), e.last()];
+            let mut count = e.count;
+            let mut eff_len = e.eff_len;
+            let mut cur_v = e.last();
+            while is_chain_internal(cur_v) {
+                let next_ei = raw_by_src[&cur_v][0];
+                let next_e = &raw_edges[next_ei];
+                let next_v = next_e.last();
+                nodes.push(next_v);
+                count += next_e.count;
+                eff_len += next_e.eff_len;
+                cur_v = next_v;
+            }
+            base_edges.push(ReducedPath {
+                nodes,
+                count,
+                eff_len,
+                psi: 0.0,
+            });
+        } else {
+            base_edges.push(raw_edges[ei].clone());
+        }
+    }
 
     // Adjacency index by endpoint avoids O(|cur| * |E|) scans on TTN-scale mega-genes
     let mut by_src: FxHashMap<u16, Vec<usize>> = FxHashMap::default();
@@ -244,5 +292,37 @@ mod tests {
         assert!(paths.contains(&vec![7, 8, 9, 10, 11, 12, 13, 14, 15, 16]));
         assert!(paths.contains(&vec![7, 8, 9, 10, 11, 12, 13, 14, 17]));
         assert!(paths.contains(&vec![7, 8, 9, 10, 11, 12, 13, 17]));
+    }
+
+    #[test]
+    fn test_reduce_graph_contracts_ttn_scale_gt64_exon_skip() {
+        // 80-edge linear inclusion chain 5->6->...->85 plus direct skipping edge 5->85.
+        // Previously hit `max_it = 64` and shattered into 16 phantom subpaths (K5, biased PSI).
+        let mut edges = Vec::with_capacity(81);
+        for u in 5u16..85u16 {
+            edges.push(PathEdge {
+                src: u,
+                dst: u + 1,
+                count: 100.0,
+                eff_len: 1.0,
+            });
+        }
+        edges.push(PathEdge {
+            src: 5,
+            dst: 85,
+            count: 100.0,
+            eff_len: 1.0,
+        });
+        let res = reduce_graph(&edges, 64, 1024);
+        assert_eq!(res.len(), 2, "80-edge skip must collapse to 2 exact paths");
+        assert_eq!(complexity(res.len()), 1, "expected K1");
+
+        let inc = res.iter().find(|p| p.nodes.len() == 81).expect("inc path");
+        let exc = res.iter().find(|p| p.nodes == vec![5, 85]).expect("exc path");
+        assert_eq!(inc.nodes, (5u16..=85u16).collect::<Vec<_>>());
+        assert!((inc.count - 8000.0).abs() < 1e-9);
+        assert!((inc.eff_len - 80.0).abs() < 1e-9);
+        assert!((exc.count - 100.0).abs() < 1e-9);
+        assert!((exc.eff_len - 1.0).abs() < 1e-9);
     }
 }

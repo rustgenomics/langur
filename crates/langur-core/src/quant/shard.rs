@@ -4,7 +4,10 @@
 use crate::align::paired::is_mate_compatible_with_tx;
 use crate::align::{PairedAlignment, ReadAlignment};
 use crate::index::MmapIndex;
-use crate::quant::apa::ApaEndProfileAccum;
+use crate::quant::apa::{
+    resolve_paired_apa_segment, resolve_single_apa_segment, ApaEndProfileAccum, ApaIndex,
+    APA_SEG_NONE,
+};
 use crate::quant::bias::{BiasAccum, BiasModel, FeatureBias, GcArena};
 use crate::quant::fld::{quantize_frag_len_bin, FragLenAccum, FLD_EC_NONE_BIN};
 use crate::quant::forensic::ForensicAccum;
@@ -634,6 +637,24 @@ impl MultiGroupKey {
         Self(buf.into_boxed_slice())
     }
 
+    /// Pack a canonically sorted, deduplicated slice of `(MultiAlignCandidate, u8)` pairs into `Box<[u16]>`.
+    fn from_candidates_with_seg(cands: &[(MultiAlignCandidate, u8)]) -> Self {
+        let total_u16: usize = cands
+            .iter()
+            .map(|(c, _)| 4 + c.path_5p.len() + c.path_3p.len())
+            .sum();
+        let mut buf = Vec::with_capacity(total_u16);
+        for (c, _) in cands {
+            buf.push((c.gene_id & 0xFFFF) as u16);
+            buf.push((c.gene_id >> 16) as u16);
+            buf.push(c.path_5p.len() as u16);
+            buf.push(c.path_3p.len() as u16);
+            buf.extend_from_slice(&c.path_5p);
+            buf.extend_from_slice(&c.path_3p);
+        }
+        Self(buf.into_boxed_slice())
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -674,6 +695,26 @@ impl MultiGroupKey {
                 (Some(_), None) => return Ordering::Greater,
             }
         }
+    }
+}
+
+/// Canonical key pairing a multi-mapper [`MultiGroupKey`] with per-candidate APA terminal-exon
+/// segment indices (`APA_SEG_NONE` for candidates that do not land in a multi-PAS 3'-UTR block).
+/// Only allocated and populated for multi-mappers where at least one candidate lands inside an
+/// APA-indexed terminal-exon block.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct ApaMultiKey {
+    pub group: MultiGroupKey,
+    pub segs: SmallVec<[u8; 4]>,
+}
+
+impl ApaMultiKey {
+    /// Deterministic canonical ordering matching [`MultiGroupKey::cmp_canonical`], breaking ties
+    /// by per-candidate APA segment indices.
+    pub fn cmp_canonical(&self, other: &Self) -> Ordering {
+        self.group
+            .cmp_canonical(&other.group)
+            .then_with(|| self.segs.cmp(&other.segs))
     }
 }
 
@@ -751,6 +792,10 @@ pub struct QuantShard {
     /// Optional PAS-anchored terminal 3'-UTR segment counts: `(apa_gene_idx, seg_idx) -> weight`.
     /// Empty (zero allocation) unless `langur quant --apa` or `--pas` is enabled.
     pub apa_counts: FxHashMap<(u32, u8), f64>,
+    /// Multi-mapping reads/pairs hitting `>= 1` APA-indexed multi-PAS terminal-exon block,
+    /// resolved after Stage 1 VBEM and deterministically routed into `apa_counts`.
+    /// Empty (zero allocation) unless APA is enabled and a multi-mapper hits an APA gene.
+    pub apa_multi_groups: FxHashMap<ApaMultiKey, u64>,
     /// Empirical 3'-end coverage profile `w(d_3')` accumulated from single-PAS calibration exons.
     pub apa_end_profile: ApaEndProfileAccum,
     /// Shard-local arena storing full 20-bin `[f32; GC_BINS]` arrays for features with `>= 3` GC bins.
@@ -806,6 +851,7 @@ impl QuantShard {
                 Default::default(),
             ),
             apa_counts: FxHashMap::default(),
+            apa_multi_groups: FxHashMap::default(),
             apa_end_profile: ApaEndProfileAccum::default(),
             gc_arena: Vec::new(),
             pos_arena: Vec::new(),
@@ -826,6 +872,7 @@ impl QuantShard {
         self.multi_groups.clear();
         self.decay_quartiles.clear();
         self.apa_counts.clear();
+        self.apa_multi_groups.clear();
         self.apa_end_profile.clear();
         self.gc_arena.clear();
         self.pos_arena.clear();
@@ -1022,17 +1069,44 @@ impl QuantShard {
         alns: &[ReadAlignment],
         bias_obs: ReadBiasObs<'_>,
     ) {
-        let mut cands: SmallVec<[MultiAlignCandidate; 3]> = SmallVec::with_capacity(alns.len());
+        self.record_single_multi_with_apa(idx, alns, bias_obs, None);
+    }
+
+    /// Record a multi-mapping single-end read (`alns.len() >= 2`), optionally capturing per-candidate
+    /// APA terminal-exon segment hits for Stage-1 VBEM posterior routing into `apa_counts`.
+    pub fn record_single_multi_with_apa(
+        &mut self,
+        idx: &MmapIndex,
+        alns: &[ReadAlignment],
+        bias_obs: ReadBiasObs<'_>,
+        apa_idx: Option<&ApaIndex>,
+    ) {
+        let mut cands: SmallVec<[(MultiAlignCandidate, u8); 3]> =
+            SmallVec::with_capacity(alns.len());
         let mut entries: WeightedEcKey = SmallVec::new();
         let mut all_have_anno = true;
+        let mut any_apa_hit = false;
         let best_score = alns.iter().map(|a| a.score).max().unwrap_or(0);
 
         for a in alns {
-            cands.push(MultiAlignCandidate {
-                gene_id: a.gene_id,
-                path_5p: a.node_path(),
-                path_3p: SmallVec::new(),
-            });
+            let apa_seg = if let Some(apa) = apa_idx {
+                if let Some((_, seg_idx)) = resolve_single_apa_segment(apa, a) {
+                    any_apa_hit = true;
+                    seg_idx
+                } else {
+                    APA_SEG_NONE
+                }
+            } else {
+                APA_SEG_NONE
+            };
+            cands.push((
+                MultiAlignCandidate {
+                    gene_id: a.gene_id,
+                    path_5p: a.node_path(),
+                    path_3p: SmallVec::new(),
+                },
+                apa_seg,
+            ));
             let txs = compatible_txs_for_single(idx, a);
             if txs.is_empty() {
                 all_have_anno = false;
@@ -1044,9 +1118,30 @@ impl QuantShard {
             }
         }
         cands.sort_unstable();
-        cands.dedup();
-
-        let mg_key = MultiGroupKey::from_candidates(&cands);
+        cands.dedup(); // dedup by (MultiAlignCandidate, apa_seg) so distinct APA segments on the same node path are preserved
+        let apa_key_opt = if any_apa_hit {
+            let apa_group = MultiGroupKey::from_candidates_with_seg(&cands);
+            let segs: SmallVec<[u8; 4]> = cands.iter().map(|&(_, s)| s).collect();
+            Some(ApaMultiKey {
+                group: apa_group,
+                segs,
+            })
+        } else {
+            None
+        };
+        let prev_len = cands.len();
+        cands.dedup_by(|a, b| a.0 == b.0);
+        let mg_key = if let Some(apa_key) = apa_key_opt {
+            let mg = if cands.len() == prev_len {
+                apa_key.group.clone()
+            } else {
+                MultiGroupKey::from_candidates_with_seg(&cands)
+            };
+            *self.apa_multi_groups.entry(apa_key).or_insert(0) += 1;
+            mg
+        } else {
+            MultiGroupKey::from_candidates_with_seg(&cands)
+        };
         if let ReadBiasObs::Wave0 { hexamers, .. } = bias_obs {
             if !hexamers.is_empty() {
                 let store = self
@@ -1118,17 +1213,43 @@ impl QuantShard {
         pairs: &[PairedAlignment],
         bias_obs: ReadBiasObs<'_>,
     ) {
-        let mut cands: SmallVec<[MultiAlignCandidate; 3]> = SmallVec::with_capacity(pairs.len());
+        self.record_paired_multi_with_apa(pairs, bias_obs, None);
+    }
+
+    /// Record a multi-mapping paired-end read pair (`pairs.len() >= 2`), optionally capturing
+    /// per-candidate APA terminal-exon segment hits for Stage-1 VBEM posterior routing.
+    pub fn record_paired_multi_with_apa(
+        &mut self,
+        pairs: &[PairedAlignment],
+        bias_obs: ReadBiasObs<'_>,
+        apa_idx: Option<&ApaIndex>,
+    ) {
+        let mut cands: SmallVec<[(MultiAlignCandidate, u8); 3]> =
+            SmallVec::with_capacity(pairs.len());
         let mut entries: WeightedEcKey = SmallVec::new();
         let mut all_have_anno = true;
+        let mut any_apa_hit = false;
         let best_score = pairs.iter().map(|p| p.score).max().unwrap_or(0);
 
         for p in pairs {
-            cands.push(MultiAlignCandidate {
-                gene_id: p.gene_id,
-                path_5p: p.mate_5p.node_path(),
-                path_3p: p.mate_3p.node_path(),
-            });
+            let apa_seg = if let Some(apa) = apa_idx {
+                if let Some((_, seg_idx)) = resolve_paired_apa_segment(apa, p) {
+                    any_apa_hit = true;
+                    seg_idx
+                } else {
+                    APA_SEG_NONE
+                }
+            } else {
+                APA_SEG_NONE
+            };
+            cands.push((
+                MultiAlignCandidate {
+                    gene_id: p.gene_id,
+                    path_5p: p.mate_5p.node_path(),
+                    path_3p: p.mate_3p.node_path(),
+                },
+                apa_seg,
+            ));
             if p.compat_txs.is_empty() {
                 all_have_anno = false;
             } else {
@@ -1148,9 +1269,30 @@ impl QuantShard {
             }
         }
         cands.sort_unstable();
-        cands.dedup();
-
-        let mg_key = MultiGroupKey::from_candidates(&cands);
+        cands.dedup(); // dedup by (MultiAlignCandidate, apa_seg) so distinct APA segments on the same node path are preserved
+        let apa_key_opt = if any_apa_hit {
+            let apa_group = MultiGroupKey::from_candidates_with_seg(&cands);
+            let segs: SmallVec<[u8; 4]> = cands.iter().map(|&(_, s)| s).collect();
+            Some(ApaMultiKey {
+                group: apa_group,
+                segs,
+            })
+        } else {
+            None
+        };
+        let prev_len = cands.len();
+        cands.dedup_by(|a, b| a.0 == b.0);
+        let mg_key = if let Some(apa_key) = apa_key_opt {
+            let mg = if cands.len() == prev_len {
+                apa_key.group.clone()
+            } else {
+                MultiGroupKey::from_candidates_with_seg(&cands)
+            };
+            *self.apa_multi_groups.entry(apa_key).or_insert(0) += 1;
+            mg
+        } else {
+            MultiGroupKey::from_candidates_with_seg(&cands)
+        };
         if let ReadBiasObs::Wave0 { hexamers, .. } = bias_obs {
             if !hexamers.is_empty() {
                 let store = self
@@ -1325,6 +1467,9 @@ impl QuantShard {
         for (k, v) in other.apa_counts {
             *self.apa_counts.entry(k).or_insert(0.0) += v;
         }
+        for (k, v) in other.apa_multi_groups {
+            *self.apa_multi_groups.entry(k).or_insert(0) += v;
+        }
         self.apa_end_profile.merge_from(&other.apa_end_profile);
         if let Some(other_f) = other.forensic {
             if let Some(ref mut dst_f) = self.forensic {
@@ -1350,6 +1495,7 @@ pub struct SampleCounts {
     pub multi_groups: FxHashMap<MultiGroupKey, FeatureCount>,
     pub decay_quartiles: FxHashMap<u32, (u32, u32)>,
     pub apa_counts: FxHashMap<(u32, u8), f64>,
+    pub apa_multi_groups: FxHashMap<ApaMultiKey, u64>,
     pub apa_end_profile: ApaEndProfileAccum,
     pub gc_arena: GcArena,
     pub pos_arena: PosArena,
@@ -1394,6 +1540,7 @@ impl SampleCounts {
                 Default::default(),
             ),
             apa_counts: FxHashMap::default(),
+            apa_multi_groups: FxHashMap::default(),
             apa_end_profile: ApaEndProfileAccum::default(),
             gc_arena: Vec::new(),
             pos_arena: Vec::new(),
@@ -1612,6 +1759,9 @@ impl SampleCounts {
         }
         for (k, v) in shard.apa_counts {
             *self.apa_counts.entry(k).or_insert(0.0) += v;
+        }
+        for (k, v) in shard.apa_multi_groups {
+            *self.apa_multi_groups.entry(k).or_insert(0) += v;
         }
         self.apa_end_profile.merge_from(&shard.apa_end_profile);
         if let Some(other_f) = shard.forensic {
@@ -2052,5 +2202,112 @@ mod tests {
         assert_eq!(a1[0][3], 2.0);
         assert_eq!(a1[0][15], 1.0);
         assert_eq!(a1[0][19], 1.0);
+    }
+
+    #[test]
+    fn test_apa_multi_groups_preserves_distinct_segments_on_same_node_path() {
+        use crate::align::{AlignedNodeSeg, PairedAlignment, ReadAlignment};
+        use crate::index::{build_index_from_files, DecoyMode, IndexBuildConfig, MmapIndex};
+        use crate::quant::apa::{build_apa_index, ApaConfig};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa = dir.path().join("r.fa");
+        let gtf = dir.path().join("r.gtf");
+        let bed = dir.path().join("p.bed");
+        let idx_p = dir.path().join("r.lidx");
+        let mut seq = vec![b'C'; 4000];
+        let bases = *b"ACGT";
+        let mut x = 0x1234_5678_9ABC_DEF0u64;
+        for (i, b) in seq.iter_mut().enumerate() {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let mut ch = bases[((x >> 32) & 3) as usize];
+            if i % 4 == 0 && ch == b'A' {
+                ch = b'G';
+            }
+            *b = ch;
+        }
+        seq[400..402].copy_from_slice(b"GT");
+        seq[998..1000].copy_from_slice(b"AG");
+        std::fs::write(&fa, format!(">chr1\n{}\n", std::str::from_utf8(&seq).unwrap())).unwrap();
+        std::fs::write(
+            &gtf,
+            "chr1\tsim\texon\t201\t400\t.\t+\t.\tgene_id \"G\"; transcript_id \"T1\";\n\
+             chr1\tsim\texon\t1001\t2500\t.\t+\t.\tgene_id \"G\"; transcript_id \"T1\";\n",
+        )
+        .unwrap();
+        std::fs::write(&bed, "chr1\t1499\t1500\tP1\t100\t+\nchr1\t2499\t2500\tP2\t100\t+\n")
+            .unwrap();
+        let icfg = IndexBuildConfig {
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf, &idx_p, &icfg).unwrap();
+        let idx = MmapIndex::open(&idx_p).unwrap();
+        let apa = build_apa_index(
+            &idx,
+            &ApaConfig {
+                enabled: true,
+                pas_bed: Some(bed),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mk_aln = |offset: u32| ReadAlignment {
+            gene_id: 0,
+            read_is_sense: true,
+            soft_left: 0,
+            soft_right: 0,
+            score: 200,
+            segs: smallvec::smallvec![AlignedNodeSeg {
+                node_id: 1,
+                node_offset: offset,
+                ref_len: 100,
+                read_len: 100,
+                matches: 100,
+                mismatches: 0,
+                indels: 0,
+            }],
+            has_circ: false,
+            adapter_rescued: false,
+        };
+        let a0 = mk_aln(150); // seg 0 (1001..1500)
+        let a1 = mk_aln(850); // seg 1 (1501..2500)
+
+        // Single-end: same MultiAlignCandidate (gene 0, path [1]), distinct APA segments 0 and 1
+        let mut sh_se = QuantShard::new_gc_only();
+        sh_se.record_single_multi_with_apa(&idx, &[a1.clone(), a0.clone()], ReadBiasObs::None, Some(&apa));
+        assert_eq!(sh_se.apa_multi_groups.len(), 1);
+        let (k_se, &c_se) = sh_se.apa_multi_groups.iter().next().unwrap();
+        assert_eq!(c_se, 1);
+        assert_eq!(k_se.group.len_candidates(), 2);
+        assert_eq!(k_se.segs.as_slice(), &[0u8, 1u8]);
+        assert_eq!(sh_se.multi_groups.len(), 1);
+        assert_eq!(sh_se.multi_groups.keys().next().unwrap().len_candidates(), 1);
+
+        // Paired-end: same MultiAlignCandidate, distinct APA segments 0 and 1
+        let mk_pair = |off: u32| PairedAlignment {
+            gene_id: 0,
+            mate_5p: mk_aln(off),
+            mate_3p: mk_aln(off + 20),
+            r1_is_5p: true,
+            score: 400,
+            frag_len: Some(120),
+            compat_txs: smallvec::smallvec![0],
+            compat_flens: smallvec::smallvec![120],
+        };
+        let mut sh_pe = QuantShard::new_gc_only();
+        sh_pe.record_paired_multi_with_apa(
+            &[mk_pair(850), mk_pair(150)],
+            ReadBiasObs::None,
+            Some(&apa),
+        );
+        assert_eq!(sh_pe.apa_multi_groups.len(), 1);
+        let (k_pe, &c_pe) = sh_pe.apa_multi_groups.iter().next().unwrap();
+        assert_eq!(c_pe, 1);
+        assert_eq!(k_pe.group.len_candidates(), 2);
+        assert_eq!(k_pe.segs.as_slice(), &[0u8, 1u8]);
+        assert_eq!(sh_pe.multi_groups.len(), 1);
+        assert_eq!(sh_pe.multi_groups.keys().next().unwrap().len_candidates(), 1);
     }
 }

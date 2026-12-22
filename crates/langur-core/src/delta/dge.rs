@@ -1150,6 +1150,36 @@ pub fn fit_dge_cohort(
     }
     let ql_prior = fit_ql_dispersion_prior(&ql_ln_mu, &ql_s2s, &ql_dfs);
 
+    // Small-panel (`3 <= n_used < 20`) flat Smyth EB dispersion pooling when shrinkage is enabled:
+    // too few genes exist for a reliable mean-dispersion slope, so pool a constant `s0_sq` and
+    // conservative prior df `d0_pool` across finite-deviance tested genes. Eliminates the steep
+    // `n = 19 -> 20` power cliff while preserving `--no-shrink` and `< 3`-gene / tie cohorts on
+    // the unpooled `p2.ql_s2.max(1.0)` finite-df F-test.
+    let small_panel_pool: Option<(f64, f64)> =
+        if opts.shrink_dispersion && (3..20).contains(&ql_prior.n_used) {
+            let mut n_pool = 0usize;
+            let mut tot_df = 0.0f64;
+            let mut tot_dev = 0.0f64;
+            for p2 in &pass2 {
+                if p2.tested && p2.d_eff > 0 && p2.ql_s2.is_finite() {
+                    let de = p2.d_eff as f64;
+                    n_pool += 1;
+                    tot_df += de;
+                    tot_dev += de * p2.ql_s2;
+                }
+            }
+            if n_pool >= 3 && tot_df > 0.0 {
+                let s0_pool = (tot_dev / tot_df).clamp(0.05, 20.0);
+                let mean_df = tot_df / (n_pool as f64);
+                let d0_pool = ((tot_df - mean_df).max(0.0) * 0.5).clamp(2.0, 10.0);
+                Some((s0_pool, d0_pool))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
     // Pass 3: Moderated QL F-test + Benjamini-Hochberg FDR
     let mut results: Vec<DgeResult> = (0..n_genes)
         .into_par_iter()
@@ -1173,10 +1203,12 @@ pub fn fit_dge_cohort(
                 };
             }
             let ln_mu = base_means[g].max(1.0).ln();
-            let (ql_tilde, f_stat, se_ql, pvalue) = if opts.shrink_dispersion && ql_prior.n_used >= 20
-            {
-                let s0_sq = ql_prior.eval_s0_sq(ln_mu);
-                let d0 = ql_prior.df_prior;
+            let eb_prior_params = if opts.shrink_dispersion && ql_prior.n_used >= 20 {
+                Some((ql_prior.eval_s0_sq(ln_mu), ql_prior.df_prior))
+            } else {
+                small_panel_pool
+            };
+            let (ql_tilde, f_stat, se_ql, pvalue) = if let Some((s0_sq, d0)) = eb_prior_params {
                 let (tilde, df_denom) = if p2.d_eff > 0 && p2.ql_s2.is_finite() {
                     let de = p2.d_eff as f64;
                     let mut d0_cur = d0;
@@ -1204,6 +1236,23 @@ pub fn fit_dge_cohort(
                     f64::NAN
                 };
                 (tilde_safe, f_val, se_adj, pv)
+            } else if p2.d_eff > 0 && p2.ql_s2.is_finite() {
+                // Floor unshrunk QL dispersion at 1.0 (matching the `.max(s0_sq)` floor in the
+                // shrinkage branch) so accidental underdispersion or exact discrete replicate ties
+                // (`ql_s2 == 0` in 2v2 low-count genes) cannot inflate `F` by 1e8x.
+                let s2 = p2.ql_s2.max(1.0);
+                let f_val = (p2.lrt / (df as f64)) / s2;
+                let se_adj = if p2.se.is_finite() {
+                    p2.se * s2.sqrt()
+                } else {
+                    f64::NAN
+                };
+                let pv = if f_val.is_finite() {
+                    f_dist_sf(f_val.max(0.0), df as f64, p2.d_eff as f64)
+                } else {
+                    f64::NAN
+                };
+                (s2, f_val, se_adj, pv)
             } else {
                 let pv = if p2.lrt.is_finite() {
                     chi2_sf(p2.lrt.max(0.0), df as f64)
@@ -1605,6 +1654,249 @@ mod tests {
             (r02 - 4.0).abs() < 0.08,
             "poscounts size-factor ratio failed: got {r02} (expected 4.0), sfs={:?}",
             cohort.size_factors
+        );
+    }
+
+    #[test]
+    fn test_dge_fallback_branch_finite_df_qlf_null_calibration() {
+        // Deterministic NB(mu=200, phi=0.05) RNG via Marsaglia-Tsang Gamma + Poisson
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^ (z >> 31)
+            }
+            fn uniform(&mut self) -> f64 {
+                (((self.next_u64() >> 11) as f64) + 0.5) / ((1u64 << 53) as f64)
+            }
+            fn normal(&mut self) -> f64 {
+                let u1 = self.uniform().max(1e-15);
+                let u2 = self.uniform();
+                (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+            }
+            fn gamma(&mut self, shape: f64) -> f64 {
+                if shape < 1.0 {
+                    return self.gamma(shape + 1.0) * self.uniform().powf(1.0 / shape);
+                }
+                let d = shape - 1.0 / 3.0;
+                let c = 1.0 / (9.0 * d).sqrt();
+                loop {
+                    let x = self.normal();
+                    let v = 1.0 + c * x;
+                    if v <= 0.0 {
+                        continue;
+                    }
+                    let v3 = v * v * v;
+                    let u = self.uniform();
+                    if u < 1.0 - 0.0331 * x * x * x * x
+                        || u.ln() < 0.5 * x * x + d * (1.0 - v3 + v3.ln())
+                    {
+                        return d * v3;
+                    }
+                }
+            }
+            fn nb(&mut self, mu: f64, phi: f64) -> f64 {
+                let r = 1.0 / phi;
+                let lam = self.gamma(r) * (mu / r);
+                // Normal approximation for Poisson(lam) when lam >= 30, exact Knuth otherwise
+                if lam >= 30.0 {
+                    (lam + lam.sqrt() * self.normal()).round().max(0.0)
+                } else {
+                    let l = (-lam).exp();
+                    let mut k = 0u64;
+                    let mut p = 1.0;
+                    loop {
+                        k += 1;
+                        p *= self.uniform();
+                        if p <= l {
+                            return (k - 1) as f64;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1. `--no-shrink` (`shrink_dispersion = false`) on 2v2 and 3v3 null cohorts (400 genes):
+        //    Previously used asymptotic chi2_sf -> 6x-10.5x Type I error blowup (10.5% at p<0.01!).
+        for (n_rep, seed) in [(2usize, 0xD6E2_2026u64), (3usize, 0xD6E3_2026u64)] {
+            let mut rng = Rng(seed);
+            let n_genes = 400usize;
+            let n_samp = n_rep * 2;
+            let mut counts = Vec::with_capacity(n_genes * n_samp);
+            let mut tpms = Vec::with_capacity(n_genes * n_samp);
+            let mut genes = Vec::with_capacity(n_genes);
+            for g in 0..n_genes {
+                genes.push(format!("G{g:04}"));
+                for _ in 0..n_samp {
+                    let y = rng.nb(200.0, 0.05);
+                    counts.push(y);
+                    tpms.push(y);
+                }
+            }
+            let cohort = DgeCohortData {
+                genes,
+                n_samples: n_samp,
+                counts,
+                tpms,
+                log_offsets: vec![0.0; n_genes * n_samp],
+                size_factors: vec![1.0; n_samp],
+            };
+            let a_files: Vec<PathBuf> = (0..n_rep).map(|i| PathBuf::from(format!("a{i}"))).collect();
+            let b_files: Vec<PathBuf> = (0..n_rep).map(|i| PathBuf::from(format!("b{i}"))).collect();
+            let design = build_two_group_design(a_files, b_files, "A", "B").unwrap();
+            let opts = DgeOptions {
+                shrink_dispersion: false,
+                ..Default::default()
+            };
+            let (res, _, _) = fit_dge_cohort(&cohort, &design, &opts).unwrap();
+            let tested: Vec<&DgeResult> = res.iter().filter(|r| r.tested).collect();
+            let p01 = tested.iter().filter(|r| r.pvalue < 0.01).count() as f64 / tested.len() as f64;
+            let p05 = tested.iter().filter(|r| r.pvalue < 0.05).count() as f64 / tested.len() as f64;
+            let fdr05 = tested.iter().filter(|r| r.fdr <= 0.05).count();
+            assert!(
+                p01 <= 0.03 && p05 <= 0.08 && fdr05 <= 2,
+                "DGE --no-shrink {n_rep}v{n_rep} Type I error inflated: p<0.01={:.2}%, p<0.05={:.2}%, FDR<=0.05={fdr05}",
+                p01 * 100.0,
+                p05 * 100.0
+            );
+        }
+
+        // 2. Default `shrink_dispersion = true` on small <20-gene cohort (`ql_prior.n_used < 20`):
+        //    30 replicates of 15-gene 3v3 null panels -> 450 tests must stay calibrated!
+        let mut rng = Rng(0x5A11_0015u64);
+        let a_files: Vec<PathBuf> = (0..3).map(|i| PathBuf::from(format!("a{i}"))).collect();
+        let b_files: Vec<PathBuf> = (0..3).map(|i| PathBuf::from(format!("b{i}"))).collect();
+        let design = build_two_group_design(a_files, b_files, "A", "B").unwrap();
+        let opts = DgeOptions::default();
+        let (mut tot, mut n01, mut n05) = (0usize, 0usize, 0usize);
+        for _ in 0..30 {
+            let mut counts = Vec::with_capacity(15 * 6);
+            let mut tpms = Vec::with_capacity(15 * 6);
+            let mut genes = Vec::with_capacity(15);
+            for g in 0..15 {
+                genes.push(format!("SG{g:02}"));
+                for _ in 0..6 {
+                    let y = rng.nb(200.0, 0.25);
+                    counts.push(y);
+                    tpms.push(y);
+                }
+            }
+            let cohort = DgeCohortData {
+                genes,
+                n_samples: 6,
+                counts,
+                tpms,
+                log_offsets: vec![0.0; 15 * 6],
+                size_factors: vec![1.0; 6],
+            };
+            let (res, _, _) = fit_dge_cohort(&cohort, &design, &opts).unwrap();
+            for r in res.iter().filter(|r| r.tested) {
+                tot += 1;
+                if r.pvalue < 0.01 {
+                    n01 += 1;
+                }
+                if r.pvalue < 0.05 {
+                    n05 += 1;
+                }
+            }
+        }
+        let p01 = n01 as f64 / tot as f64;
+        let p05 = n05 as f64 / tot as f64;
+        assert!(
+            p01 <= 0.03 && p05 <= 0.08,
+            "DGE <20-gene panel Type I error inflated: p<0.01={:.2}%, p<0.05={:.2}%",
+            p01 * 100.0,
+            p05 * 100.0
+        );
+
+        // 3. LA-R2-P1-1: Exact discrete replicate ties in 2v2 (`ql_s2 == 0`) must floor `s2` at 1.0
+        //    (preventing 1e8x F-stat blowup and false discoveries under --no-shrink and <20-gene panels).
+        let a2: Vec<PathBuf> = (0..2).map(|i| PathBuf::from(format!("a{i}"))).collect();
+        let b2: Vec<PathBuf> = (0..2).map(|i| PathBuf::from(format!("b{i}"))).collect();
+        let d22 = build_two_group_design(a2, b2, "A", "B").unwrap();
+        let tie_cohort = DgeCohortData {
+            genes: vec!["TIE_10PCT".into(), "TIE_SMALL".into()],
+            n_samples: 4,
+            counts: vec![200.0, 200.0, 220.0, 220.0, 20.0, 20.0, 25.0, 25.0],
+            tpms: vec![200.0, 200.0, 220.0, 220.0, 20.0, 20.0, 25.0, 25.0],
+            log_offsets: vec![0.0; 8],
+            size_factors: vec![1.0; 4],
+        };
+        for shrink in [true, false] {
+            let opts = DgeOptions {
+                shrink_dispersion: shrink,
+                ..Default::default()
+            };
+            let (res, _, _) = fit_dge_cohort(&tie_cohort, &d22, &opts).unwrap();
+            for r in &res {
+                assert!(
+                    r.ql_disp >= 1.0 && r.pvalue > 0.10,
+                    "2v2 exact replicate tie blew up (shrink={shrink}): {r:?}"
+                );
+            }
+        }
+
+        // 4. Small-panel (`3 <= n_used < 20`) flat Smyth EB pooling recovers 2x DE power at 3v3
+        //    without inflating null Type I error.
+        let mut rng_sp = Rng(0x5A11_EB15u64);
+        let a3: Vec<PathBuf> = (0..3).map(|i| PathBuf::from(format!("a{i}"))).collect();
+        let b3: Vec<PathBuf> = (0..3).map(|i| PathBuf::from(format!("b{i}"))).collect();
+        let d33 = build_two_group_design(a3, b3, "A", "B").unwrap();
+        let opts_sp = DgeOptions {
+            min_count: 3.0,
+            ..Default::default()
+        };
+        let (mut de_tot, mut de_fdr, mut null_tot, mut null_p05) = (0usize, 0usize, 0usize, 0usize);
+        for _ in 0..80 {
+            let mut counts = Vec::with_capacity(15 * 6);
+            let mut tpms = Vec::with_capacity(15 * 6);
+            let mut genes = Vec::with_capacity(15);
+            for g in 0..15 {
+                genes.push(format!("SP{g:02}"));
+                let mu = 150.0;
+                for j in 0..6 {
+                    let m = if g < 4 && j < 3 { mu * 2.0 } else { mu };
+                    let y = rng_sp.nb(m, 0.05);
+                    counts.push(y);
+                    tpms.push(y);
+                }
+            }
+            let cohort = DgeCohortData {
+                genes,
+                n_samples: 6,
+                counts,
+                tpms,
+                log_offsets: vec![0.0; 15 * 6],
+                size_factors: vec![1.0; 6],
+            };
+            let (res, _, _) = fit_dge_cohort(&cohort, &d33, &opts_sp).unwrap();
+            for (g, r) in res.iter().enumerate() {
+                if !r.tested || !r.pvalue.is_finite() {
+                    continue;
+                }
+                if g < 4 {
+                    de_tot += 1;
+                    if r.fdr <= 0.05 {
+                        de_fdr += 1;
+                    }
+                } else {
+                    null_tot += 1;
+                    if r.pvalue < 0.05 {
+                        null_p05 += 1;
+                    }
+                }
+            }
+        }
+        let tpr = de_fdr as f64 / de_tot as f64;
+        let fpr = null_p05 as f64 / null_tot as f64;
+        assert!(
+            tpr >= 0.55 && fpr <= 0.055,
+            "small-panel 15-gene 3v3 flat EB pooling failed: TPR(FDR<=0.05)={:.1}%, null(p<0.05)={:.2}%",
+            tpr * 100.0,
+            fpr * 100.0
         );
     }
 }

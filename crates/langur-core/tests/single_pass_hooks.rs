@@ -773,3 +773,169 @@ chr1\tT\texon\t801\t1400\t.\t+\t.\tgene_id \"G1\"; transcript_id \"T1\";
         );
     }
 }
+
+#[test]
+fn test_apa_multimapper_routing_overlapping_3utr_se_pe_and_determinism() {
+    let dir = tempfile::tempdir().unwrap();
+    let seq = pseudo_dna(0xCAFE_BABE_DEAD_BEEF, 10_000);
+    let fa = dir.path().join("ov.fa");
+    let gtf = dir.path().join("ov.gtf");
+    let idx_p = dir.path().join("ov.lidx");
+    std::fs::write(
+        &fa,
+        format!(">chr1\n{}\n", std::str::from_utf8(&seq).unwrap()),
+    )
+    .unwrap();
+
+    // GENE_A (+): exon1 201..500, terminal 3'-UTR 1001..2500 (proximal PAS 1500, distal PAS 2500).
+    // GENE_B_SAME (+): same-strand overlapping gene on 1601..2600 + 3001..3300 (unexpressed, 0 unique reads).
+    // GENE_B_AS (-): antisense overlapping gene on 1601..2600 + 3001..3300 (unexpressed, 0 unique reads).
+    // GENE_C_CTRL (+): isolated control 2-PAS gene on 5201..5500 + 6001..7500 (PAS 6500 & 7500).
+    let gtf_s = "\
+chr1\tsrc\texon\t201\t500\t.\t+\t.\tgene_id \"GENE_A\"; transcript_id \"A1\";
+chr1\tsrc\texon\t1001\t1500\t.\t+\t.\tgene_id \"GENE_A\"; transcript_id \"A1\";
+chr1\tsrc\texon\t201\t500\t.\t+\t.\tgene_id \"GENE_A\"; transcript_id \"A2\";
+chr1\tsrc\texon\t1001\t2500\t.\t+\t.\tgene_id \"GENE_A\"; transcript_id \"A2\";
+chr1\tsrc\texon\t1601\t2600\t.\t+\t.\tgene_id \"GENE_B_SAME\"; transcript_id \"BS1\";
+chr1\tsrc\texon\t3001\t3300\t.\t+\t.\tgene_id \"GENE_B_SAME\"; transcript_id \"BS1\";
+chr1\tsrc\texon\t1601\t2600\t.\t-\t.\tgene_id \"GENE_B_AS\"; transcript_id \"BA1\";
+chr1\tsrc\texon\t3001\t3300\t.\t-\t.\tgene_id \"GENE_B_AS\"; transcript_id \"BA1\";
+chr1\tsrc\texon\t5201\t5500\t.\t+\t.\tgene_id \"GENE_C_CTRL\"; transcript_id \"C1\";
+chr1\tsrc\texon\t6001\t6500\t.\t+\t.\tgene_id \"GENE_C_CTRL\"; transcript_id \"C1\";
+chr1\tsrc\texon\t5201\t5500\t.\t+\t.\tgene_id \"GENE_C_CTRL\"; transcript_id \"C2\";
+chr1\tsrc\texon\t6001\t7500\t.\t+\t.\tgene_id \"GENE_C_CTRL\"; transcript_id \"C2\";
+";
+    std::fs::write(&gtf, gtf_s).unwrap();
+    let bcfg = IndexBuildConfig {
+        decoy_mode: DecoyMode::None,
+        ..Default::default()
+    };
+    langur_core::index::build_index_from_files(&fa, &gtf, &idx_p, &bcfg).unwrap();
+    let idx = MmapIndex::open(&idx_p).unwrap();
+
+    // 1. Single-end 100% distal reads across GENE_A (1001..2500) and GENE_C_CTRL (6001..7500)
+    let se_fq = dir.path().join("se.fq");
+    {
+        let mut s = String::new();
+        let mut rid = 0usize;
+        for &(base_start, label) in &[(1000usize, "A"), (6000usize, "C")] {
+            for step in 0..700usize {
+                let pos0 = base_start + step * 2;
+                let read = std::str::from_utf8(&seq[pos0..pos0 + 100]).unwrap();
+                s.push_str(&format!("@{label}_{rid}\n{read}\n+\n{}\n", "I".repeat(100)));
+                rid += 1;
+            }
+        }
+        std::fs::write(&se_fq, s).unwrap();
+    }
+
+    let parse_apa_gene = |apa_gz: &std::path::Path, gene: &str| -> (f64, f64) {
+        let txt = String::from_utf8(read_gz_bytes(apa_gz)).unwrap();
+        for line in txt.lines().skip(1) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols[0] == gene {
+                return (
+                    cols[8].parse::<f64>().unwrap(),
+                    cols[11].parse::<f64>().unwrap(),
+                );
+            }
+        }
+        panic!("missing {gene} in {}", apa_gz.display());
+    };
+
+    for (tag, smode) in [
+        ("se_fr", StrandMode::ForwardFR),
+        ("se_unstranded", StrandMode::Unstranded),
+    ] {
+        let out_pref = dir.path().join(tag);
+        let cfg = QuantConfig {
+            r1: se_fq.clone(),
+            out_prefix: out_pref.clone(),
+            align: AlignConfig {
+                strand_mode: smode,
+                ..Default::default()
+            },
+            apa: ApaConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            bias_correct: false,
+            ..Default::default()
+        };
+        quantify_sample_with_apa(&idx, &cfg, None).unwrap();
+        let apa_p = dir.path().join(format!("{tag}.apa.gz"));
+        let (psi_a, reads_a) = parse_apa_gene(&apa_p, "GENE_A");
+        let (psi_c, reads_c) = parse_apa_gene(&apa_p, "GENE_C_CTRL");
+        assert!(
+            psi_a > 0.99 && (psi_a - psi_c).abs() < 1e-3,
+            "{tag}: GENE_A Psi_Distal collapsed ({psi_a:.5} vs ctrl {psi_c:.5})"
+        );
+        assert!(
+            (reads_a - reads_c).abs() <= 1.0 && reads_a >= 699.0,
+            "{tag}: GENE_A Total_Reads lost multi-mappers ({reads_a:.1} vs ctrl {reads_c:.1})"
+        );
+    }
+
+    // 2. Paired-end 100% distal reads + thread-count bitwise determinism (-t 1 vs -t 4)
+    let pe_r1 = dir.path().join("pe_r1.fq");
+    let pe_r2 = dir.path().join("pe_r2.fq");
+    {
+        let mut s1 = String::new();
+        let mut s2 = String::new();
+        let mut rid = 0usize;
+        for &(base_start, label) in &[(1000usize, "A"), (6000usize, "C")] {
+            for step in 0..600usize {
+                let pos0 = base_start + step * 2;
+                let r1_seq = std::str::from_utf8(&seq[pos0..pos0 + 100]).unwrap();
+                let r2_rc = revcomp(&seq[pos0 + 100..pos0 + 200]);
+                let r2_seq = std::str::from_utf8(&r2_rc).unwrap();
+                s1.push_str(&format!("@{label}_{rid}/1\n{r1_seq}\n+\n{}\n", "I".repeat(100)));
+                s2.push_str(&format!("@{label}_{rid}/2\n{r2_seq}\n+\n{}\n", "I".repeat(100)));
+                rid += 1;
+            }
+        }
+        std::fs::write(&pe_r1, s1).unwrap();
+        std::fs::write(&pe_r2, s2).unwrap();
+    }
+
+    let mut pe_bytes: Vec<Vec<u8>> = Vec::new();
+    for &threads in &[1usize, 4usize] {
+        let out_pref = dir.path().join(format!("pe_t{threads}"));
+        let cfg = QuantConfig {
+            r1: pe_r1.clone(),
+            r2: Some(pe_r2.clone()),
+            out_prefix: out_pref.clone(),
+            align: AlignConfig {
+                strand_mode: StrandMode::ForwardFR,
+                ..Default::default()
+            },
+            apa: ApaConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            bias_correct: false,
+            ..Default::default()
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| quantify_sample_with_apa(&idx, &cfg, None).unwrap());
+        let apa_p = dir.path().join(format!("pe_t{threads}.apa.gz"));
+        let (psi_a, reads_a) = parse_apa_gene(&apa_p, "GENE_A");
+        let (psi_c, reads_c) = parse_apa_gene(&apa_p, "GENE_C_CTRL");
+        assert!(
+            psi_a > 0.99 && (psi_a - psi_c).abs() < 1e-3,
+            "pe_t{threads}: GENE_A Psi_Distal collapsed ({psi_a:.5} vs ctrl {psi_c:.5})"
+        );
+        assert!(
+            (reads_a - reads_c).abs() <= 1.0 && reads_a >= 599.0,
+            "pe_t{threads}: GENE_A Total_Reads lost multi-mappers ({reads_a:.1} vs ctrl {reads_c:.1})"
+        );
+        pe_bytes.push(read_gz_bytes(&apa_p));
+    }
+    assert_eq!(
+        pe_bytes[0], pe_bytes[1],
+        "PE APA multi-mapper routing must be bitwise identical across -t 1 and -t 4"
+    );
+}

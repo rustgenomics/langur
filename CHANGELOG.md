@@ -1,5 +1,17 @@
 # Changelog
 
+## v1.8.7
+
+Ships all adversarial audit fixes across APA multi-mapper quantification, `NB-QLF` differential expression, mega-gene splice-graph reduction, and Empirical Bayes posterior calibration, and syncs minimum `genomics-rs` dependencies to **`0.4.4`**:
+* **Stage-1 VBEM multi-mapper routing into APA (`quant/{apa,shard,vbem}.rs`, `io/pipeline.rs`):** Routes multi-mapping single-end and paired-end reads hitting APA multi-PAS terminal-exon blocks via converged Stage-1 VBEM posteriors (`ApaMultiKey` + `route_apa_multimappers_owned`), eliminating the `-0.759` `Psi_Distal` collapse on overlapping 3'-UTRs (both stranded same-strand and unstranded antisense) with exact multi-segment share conservation (matching Stage-2 splicing shares), zero alignment-time overhead, untouched non-overlapping genes, and strict `-t 1 == -t 4 == -t 16` SHA-256 bit-determinism.
+* **`NB-QLF` DGE fallback calibration & small-panel flat Smyth EB pooling (`delta/dge.rs`):** Replaces the asymptotic `chi2_sf` fallback (`--no-shrink` or `< 20`-gene cohorts) with finite-df `f_dist_sf((lrt / df) / s2, df, d_eff)` floored at `s2.max(1.0)` (eliminating `6×–10.5×` Type I error inflation and `2v2` exact-tie `F ≈ 1e8` false discoveries), and adds flat pooled Smyth EB moderation (`3 <= n_used < 20` under default shrinkage) to remove the `n = 19 → 20` power cliff (`3v3` 2× DE `FDR <= 0.05` TPR `~66–73%` with strictly sub-nominal null rates).
+* **Mega-gene linear chain contraction (`events/reduce.rs`):** Pre-contracts maximal degree-`(1,1)` linear chains in `O(|E|)` inside `reduce_graph`, eliminating `max_it = 64` shattering on `TTN`/`NEB`-scale `> 64`-exon skips (`K5` biased PSI → exact `K1`, `0.00000` error).
+* **`--eb-posterior` contrast gating & extreme-scale invariance (`delta/{glm,apa,eb_posterior}.rs`):** Gates the 5 EB posterior columns in splicing and APA on `max_df == 1 && any(finite DeltaPsi)` (omitting all-`NA` columns cleanly on omnibus `df >= 2` and 1-df interaction contrasts) and replaces `1e-12`/`1e-15` floors on continuous/unbounded slopes with `> 0.0` / `f64::MIN_POSITIVE` (exact scale invariance across `1e-15..1e300`).
+* **Non-polymorphic `df_denom` & doc hygiene (`delta/glm.rs`, `events/psi.rs`):** Non-polymorphic events now use `(s0_sq, d0)` directly without adding unused `d_res` to `df_denom`; updated stale `RI` comments in `apply_pcr_stack_cap` (`touches_ipa`).
+* **`genomics-rs 0.4.4` sync:** Bumps `genomics-core`, `genomics-qc`, and `genomics-anno` to **`0.4.4`**.
+
+---
+
 ## v1.8.6
 
 Cuts built-in forensic `+QC` wall-time overhead by **6.2×** (`+2.78 s → +0.45 s` / `+3.1%` wall, **`+1.38%`** CPU instructions, `~0 MB` Max RSS delta on 10M PE GM12878 at `-t 8`, 100% `-t 1 == -t 4 == -t 8` SHA-256 bit-identical) and bumps minimum `genomics-rs` dependencies to **`0.4.3`**:

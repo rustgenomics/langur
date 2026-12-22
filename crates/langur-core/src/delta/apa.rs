@@ -954,7 +954,8 @@ pub fn process_apa_files_glm(
         .map(|r| r.df)
         .max()
         .unwrap_or(design.test_cols.len());
-    let eb_bundle = if opts.eb_posterior && max_df == 1 {
+    let has_finite_dpsi = results.iter().any(|r| r.tested && r.delta_psi.is_finite());
+    let eb_bundle = if opts.eb_posterior && max_df == 1 && has_finite_dpsi {
         let is_poly: Vec<bool> = events.iter().map(is_polymorphic_event).collect();
         let (posts, eff_prior, _) = compute_eb_posteriors(
             &events,
@@ -966,6 +967,12 @@ pub fn process_apa_files_glm(
         );
         Some((posts, eff_prior))
     } else {
+        if opts.eb_posterior {
+            eprintln!(
+                "  APA EB effect posterior skipped (requires 1-df contrast with finite DeltaPsi; max_df={})",
+                max_df
+            );
+        }
         None
     };
 
@@ -1516,5 +1523,73 @@ mod tests {
             lines.join("\n")
         );
         assert!(lines[1].starts_with("G_TESTED\tREAL_GENE\t"));
+    }
+
+    #[test]
+    fn test_apa_eb_posterior_skipped_on_interaction_with_nan_dpsi() {
+        use crate::delta::design::build_design_from_table_with_exts;
+        let dir = tempfile::tempdir().unwrap();
+        let hdr = "Gene\tGene_Name\tCoord\tStrand\tNum_PAS\tProximal_PAS\tDistal_PAS\tUTR_Span_bp\tPsi_Distal\tPAU_Proximal\tPAU_Distal\tTotal_Reads\tSeg_Reads\tInf_Var\tPAS_Coords\tPAS_PAUs\tAPA_Type\n";
+        let mut table = String::from("sample\tfile\tbatch\tcondition\n");
+        for (idx, (b, c, psi)) in [
+            ("B0", "ctrl", 0.20),
+            ("B0", "ctrl", 0.22),
+            ("B0", "trt", 0.21),
+            ("B0", "trt", 0.19),
+            ("B1", "ctrl", 0.20),
+            ("B1", "ctrl", 0.22),
+            ("B1", "trt", 0.80),
+            ("B1", "trt", 0.82),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut body = String::from(hdr);
+            for g in 0..8 {
+                let p = (*psi + 0.002 * g as f64).min(0.95);
+                body.push_str(&format!(
+                    "G{g:02}\tGN{g}\tchr1:{}-{}\t+\t2\t1500\t2000\t500\t{p:.5}\t{:.5}\t{p:.5}\t200.0\t100.0,100.0\t0.001\t1500,2000\t{:.5},{p:.5}\tTUTR\n",
+                    g * 3000 + 1,
+                    g * 3000 + 2000,
+                    1.0 - p,
+                    1.0 - p
+                ));
+            }
+            let fp = dir.path().join(format!("s{idx}.apa.gz"));
+            write_gz(&fp, &body);
+            table.push_str(&format!("s{idx}\t{}\t{b}\t{c}\n", fp.display()));
+        }
+        let design_tsv = dir.path().join("ix_apa.tsv");
+        std::fs::write(&design_tsv, table).unwrap();
+        let design = build_design_from_table_with_exts(
+            &design_tsv,
+            "~ batch * condition",
+            "batch:condition",
+            dir.path(),
+            "file",
+            &[".apa.gz"],
+        )
+        .unwrap();
+        let out_p = dir.path().join("ix.apa.diff.gz");
+        let opts = ApaDeltaOptions {
+            eb_posterior: true,
+            ..Default::default()
+        };
+        let (_, _, _, _, eb_bundle) =
+            process_apa_files_glm(&out_p, &design, &opts, None).unwrap();
+        assert!(
+            eb_bundle.is_none(),
+            "APA 1-df interaction with DeltaPsi=NA must skip EB posterior"
+        );
+        let lines: Vec<String> = BufReader::new(MultiGzDecoder::new(File::open(&out_p).unwrap()))
+            .lines()
+            .map(|l| l.unwrap())
+            .collect();
+        assert!(
+            !lines[0].contains("Post_DeltaPsi_Distal"),
+            "APA header must not contain all-NA EB columns: {}",
+            lines[0]
+        );
+        assert_eq!(lines[0].split('\t').count(), lines[1].split('\t').count());
     }
 }

@@ -26,7 +26,8 @@ use crate::quant::fld::{
 use crate::quant::shard::{ReadBiasObs, WeightedEcKey};
 use crate::quant::{
     build_apa_index, compute_junction_complexity, compute_sample_qc_precomputed,
-    quantify_all_apa, record_paired_apa, record_single_apa, route_multimappers_to_stage2_owned,
+    quantify_all_apa, record_paired_apa, record_single_apa, route_apa_multimappers_owned,
+    route_multimappers_to_stage2_owned,
     sanitize_tsv_cell, write_apa_gz_with_compression, write_cohort_qc_tsv, ApaConfig,
     ApaHexamerStrand, ApaIndex, ApaQcSignal, CohortQcRow, ForensicAccum, ForensicDb, QuantShard,
     SampleCounts, SampleQcMetrics, VbemCcGraph, VbemConfig, WeightedEc, FORENSIC_QC_HEADERS,
@@ -2326,7 +2327,7 @@ fn finish_quant_from_counts_inner(
         active_cfg.align.min_novel_overhang,
     );
 
-    // 6. Stage 1 -> Stage 2 routing (converged transcript/gene posteriors -> per-gene nodes/edges/double-jnc)
+    // 6. Stage 1 -> Stage 2 routing (converged transcript/gene posteriors -> per-gene nodes/edges/double-jnc & APA)
     let (final_nodes, final_edges, final_double_jnc) = route_multimappers_to_stage2_owned(
         idx,
         &mut sample_counts,
@@ -2334,6 +2335,9 @@ fn finish_quant_from_counts_inner(
         &bias_model,
         cfg.bias_correct,
     );
+    if let Some(apa) = apa_ref {
+        route_apa_multimappers_owned(idx, apa, &mut sample_counts, &vbem_final);
+    }
     let vbem_secs = t_vbem0.elapsed().as_secs_f64();
 
     // 7. Stage 2: Bounded-memory streaming local splice-graph event PSI quantification -> `.psi.gz`
@@ -2677,7 +2681,7 @@ fn record_single_outcome_inner(
                 }
             } else {
                 shard.stats.multimap_reads += 1;
-                shard.record_single_multi(idx, alns, bias_obs);
+                shard.record_single_multi_with_apa(idx, alns, bias_obs, apa_idx);
             }
 
             if let Some((id, qual, sam_lines)) = sam_ctx {
@@ -2865,7 +2869,7 @@ fn record_paired_outcome_inner(
                 }
             } else {
                 shard.stats.multimap_reads += 1;
-                shard.record_paired_multi(pairs, bias_obs);
+                shard.record_paired_multi_with_apa(pairs, bias_obs, apa_idx);
             }
 
             if let Some((id1, q1, id2, q2, sam_lines)) = sam_ctx {

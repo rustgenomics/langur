@@ -140,12 +140,13 @@ fn calibrated_z_and_se(res: &GlmResult, is_two_group: bool) -> (f64, f64) {
     };
 
     let z = sign * z_abs;
-    let s_eff = if abs_d > 1e-12 && z_abs > 1e-7 {
+    let min_abs_d = if is_two_group { 1e-12 } else { 0.0 };
+    let s_eff = if abs_d > min_abs_d && z_abs > 1e-7 {
         let raw = abs_d / z_abs;
         if is_two_group {
             raw.clamp(1e-15, 1.0)
         } else {
-            raw.max(1e-15)
+            raw.max(f64::MIN_POSITIVE)
         }
     } else {
         let mean_psi = if is_two_group && res.psi_a.is_finite() && res.psi_b.is_finite() {
@@ -161,7 +162,7 @@ fn calibrated_z_and_se(res: &GlmResult, is_two_group: bool) -> (f64, f64) {
             if is_two_group {
                 raw.clamp(0.005, 0.50)
             } else {
-                raw.max(1e-12)
+                raw.max(f64::MIN_POSITIVE)
             }
         } else {
             0.10
@@ -830,10 +831,10 @@ pub fn compute_eb_posteriors_unbounded(
                 0.0
             };
             let z = sign * z_abs;
-            let s_eff = if abs_e > 1e-12 && z_abs > 1e-7 {
-                (abs_e / z_abs).max(1e-15)
+            let s_eff = if abs_e > 0.0 && z_abs > 1e-7 {
+                (abs_e / z_abs).max(f64::MIN_POSITIVE)
             } else if ses[i].is_finite() && ses[i] > 0.0 {
-                ses[i].max(1e-12)
+                ses[i].max(f64::MIN_POSITIVE)
             } else {
                 0.5
             };
@@ -1222,6 +1223,102 @@ mod tests {
                 p1.pis[j].to_bits(),
                 p2.pis[j].to_bits(),
                 "non-deterministic parallel weight at component {j}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_continuous_and_unbounded_eb_scale_invariance_at_1e11() {
+        let scale = 1e11f64;
+        let inv = 1.0 / scale;
+        let n = 40usize;
+        let events: Vec<GlmEventData> = (0..n)
+            .map(|i| GlmEventData {
+                gene: format!("G{i}"),
+                node: "1".into(),
+                coord: format!("chr1:{}-{}", i * 100 + 1, i * 100 + 50),
+                strand: "+".into(),
+                etype: "CE".into(),
+                complexity: 1,
+                entropy: 0.5,
+                valid_idx: (0..10).collect(),
+                psi: vec![0.5; 10],
+                eff_reads: vec![120.0; 10],
+                samp_a: 0,
+                samp_b: 0,
+                mean_reads_a: 120.0,
+                mean_reads_b: 120.0,
+            })
+            .collect();
+        let is_poly = vec![true; n];
+
+        let mk_res = |s: f64| -> Vec<GlmResult> {
+            (0..n)
+                .map(|i| {
+                    let (d, p, se) = if i < 5 {
+                        (0.06 * s, 1e-18, 0.03 * s)
+                    } else {
+                        (1e-4 * s * if i % 2 == 0 { 1.0 } else { -1.0 }, 0.60, 0.02 * s)
+                    };
+                    GlmResult {
+                        tested: true,
+                        psi_a: 0.5,
+                        psi_b: f64::NAN,
+                        delta_psi: d,
+                        log_odds: 4.0 * d,
+                        se,
+                        dispersion: 0.01,
+                        lrt: 1.0,
+                        df: 1,
+                        pvalue: p,
+                    }
+                })
+                .collect()
+        };
+
+        let r_base = mk_res(1.0);
+        let r_scaled = mk_res(inv);
+        let (eb_base, _, _) = compute_eb_posteriors(&events, &r_base, &is_poly, false, false, 0.05);
+        let (eb_scaled, _, _) =
+            compute_eb_posteriors(&events, &r_scaled, &is_poly, false, false, 0.05 * inv);
+        for i in [0usize, 10] {
+            let rel_post = (eb_scaled[i].post_delta_psi * scale - eb_base[i].post_delta_psi).abs()
+                / eb_base[i].post_delta_psi.abs().max(1e-30);
+            let rel_sd = (eb_scaled[i].post_sd * scale - eb_base[i].post_sd).abs()
+                / eb_base[i].post_sd.abs().max(1e-30);
+            assert!(
+                rel_post < 1e-12 && rel_sd < 1e-12,
+                "continuous EB scale invariance broken at i={i}: rel_post={rel_post:.2e}, rel_sd={rel_sd:.2e}"
+            );
+            assert!((eb_scaled[i].prob_dpsi - eb_base[i].prob_dpsi).abs() < 1e-12);
+        }
+
+        // Unbounded EB path (used by DGE) must also stay scale-invariant at 1e11
+        let eff_base: Vec<f64> = r_base.iter().map(|r| r.delta_psi).collect();
+        let eff_scaled: Vec<f64> = r_scaled.iter().map(|r| r.delta_psi).collect();
+        let pvals: Vec<f64> = r_base.iter().map(|r| r.pvalue).collect();
+        let se_base: Vec<f64> = r_base.iter().map(|r| r.se).collect();
+        let se_scaled: Vec<f64> = r_scaled.iter().map(|r| r.se).collect();
+        let tested = vec![true; n];
+        let dfs = vec![1usize; n];
+        let (ub_base, _) =
+            compute_eb_posteriors_unbounded(&eff_base, &pvals, &se_base, &tested, &dfs, 0.05);
+        let (ub_scaled, _) = compute_eb_posteriors_unbounded(
+            &eff_scaled,
+            &pvals,
+            &se_scaled,
+            &tested,
+            &dfs,
+            0.05 * inv,
+        );
+        for i in [0usize, 10] {
+            let rel_post = (ub_scaled[i].post_delta_psi * scale - ub_base[i].post_delta_psi).abs()
+                / ub_base[i].post_delta_psi.abs().max(1e-30);
+            let rel_sd = (ub_scaled[i].post_sd * scale - ub_base[i].post_sd).abs()
+                / ub_base[i].post_sd.abs().max(1e-30);
+            assert!(
+                rel_post < 1e-12 && rel_sd < 1e-12,
+                "unbounded EB scale invariance broken at i={i}: rel_post={rel_post:.2e}, rel_sd={rel_sd:.2e}"
             );
         }
     }

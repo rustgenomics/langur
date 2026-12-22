@@ -21,7 +21,7 @@ pub struct EventConfig {
     pub allow_circ: bool,
     /// Minimum relative edge weight vs max edge in gene (matches Whippet2 `0.0001`).
     pub min_edge_weight: f64,
-    /// Enable MAJIQ-style PCR-stack soft-capping on novel/`RI`/`IPA` junctions (default `true`).
+    /// Enable MAJIQ-style PCR-stack soft-capping on novel/`IPA` junctions (default `true`).
     pub stack_filter: bool,
     /// Minimum count threshold to trigger single-position PCR-stack soft-capping (default `10.0`).
     pub stack_min_count: f64,
@@ -662,21 +662,21 @@ where
     Ok(summary)
 }
 
-/// Apply MAJIQ-style single-position PCR-stack soft-capping ONLY to novel or RI/IPA-touching
+/// Apply MAJIQ-style single-position PCR-stack soft-capping ONLY to novel or IPA-touching
 /// junctions when read geometry allows multiple overhang positions (`mean_read_len >= 2*min_ov + 4`).
-/// Annotated non-RI/non-IPA junctions are NEVER capped.
+/// Annotated non-IPA junctions (including annotated RI exon-intron boundaries) are NEVER capped.
 #[inline]
 pub fn apply_pcr_stack_cap(
     count: f64,
     distinct_pos: u32,
     is_annotated: bool,
-    touches_ri: bool,
+    touches_ipa: bool,
     cfg: &EventConfig,
 ) -> f64 {
     if !cfg.stack_filter {
         return count;
     }
-    if is_annotated && !touches_ri {
+    if is_annotated && !touches_ipa {
         return count;
     }
     let geometry_allows_multi = cfg.mean_read_len >= (2 * cfg.min_overhang + 4) as f64;
@@ -3324,9 +3324,9 @@ mod tests {
         // Annotated spliced junction (0, 2) requires 4 bp overhang -> 93/93 = 1.0
         let eff_anno = edge_effective_length(&nodes, true, 0, 2, true, &cfg);
         assert!((eff_anno - 1.0).abs() < 1e-6, "got {eff_anno}");
-        // Canonical contiguous AD edge is exempt from PCR-stack cap (is_anno=true, touches_ri=false)
+        // Canonical contiguous AD edge is exempt from PCR-stack cap (is_anno=true, touches_ipa=false)
         assert_eq!(apply_pcr_stack_cap(50.0, 1, true, false, &cfg), 50.0);
-        // Contiguous RI edge (touches_ri=true) is STILL capped at stack_cap_reads=2.0
+        // Contiguous IPA edge (touches_ipa=true) is STILL capped at stack_cap_reads=2.0
         assert_eq!(apply_pcr_stack_cap(50.0, 1, true, true, &cfg), 2.0);
     }
 

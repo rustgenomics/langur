@@ -1018,18 +1018,22 @@ fn test_eb_posterior_bit_parity_stratification_continuous_and_omnibus() {
         }
     }
 
-    // 3. Omnibus multi-level contrast (df=2): emits NA gracefully in all 5 EB columns
+    // 3. Omnibus multi-level contrast (df=2): skips EB posterior cleanly (18-col schema, no all-NA EB columns)
     let d_omni =
         build_design_from_table(&design_path, "~ group", "group", dir.path(), "psi_file").unwrap();
     assert_eq!(d_omni.test_cols.len(), 2);
     let out_omni = dir.path().join("omni_eb.diff.gz");
     process_psi_files_glm(&out_omni, &d_omni, &opts_eb_no_gene).unwrap();
     let lines_omni = read_gz(&out_omni);
-    assert_eq!(lines_omni[0].split('\t').count(), 23);
+    assert_eq!(lines_omni[0].split('\t').count(), 18);
+    assert!(
+        !lines_omni[0].contains("Post_DeltaPsi"),
+        "omnibus df>=2 must not emit all-NA EB columns: {}",
+        lines_omni[0]
+    );
     for line in &lines_omni[1..] {
         let c: Vec<&str> = line.split('\t').collect();
-        assert_eq!(c.len(), 23);
-        assert_eq!(&c[18..23], &["NA", "NA", "NA", "NA", "NA"]);
+        assert_eq!(c.len(), 18);
     }
 }
 

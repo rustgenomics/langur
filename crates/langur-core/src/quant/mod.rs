@@ -13,9 +13,9 @@ pub mod vbem;
 pub use apa::{
     build_apa_eff_len_matrix, build_apa_eff_len_matrix_with_bias, build_apa_index,
     is_internal_priming_tract, quantify_all_apa, record_paired_apa, record_single_apa,
-    solve_apa_em, write_apa_gz, write_apa_gz_with_compression, ApaBlock, ApaConfig, ApaEndProfile,
-    ApaEndProfileAccum, ApaGene,
-    ApaHexamerStrand, ApaIndex, ApaQuantRow, ApaType,
+    resolve_paired_apa_segment, resolve_single_apa_segment, solve_apa_em, write_apa_gz,
+    write_apa_gz_with_compression, ApaBlock, ApaConfig, ApaEndProfile, ApaEndProfileAccum,
+    ApaGene, ApaHexamerStrand, ApaIndex, ApaQuantRow, ApaType, APA_SEG_NONE,
 };
 pub use bias::{BiasAccum, BiasModel, FeatureBias, GcArena, GcSlot};
 pub use fld::{FragLenAccum, FragLenDist};
@@ -31,11 +31,11 @@ pub use qc::{
     RESERVED_QC_HEADERS,
 };
 pub use shard::{
-    JunctionStats, MultiAlignCandidate, MultiCandView, MultiGroupKey, PosArena, PosSlice, PosSlot,
-    PrimerCount, QuantShard, SampleCounts, SampleMapStats,
+    ApaMultiKey, JunctionStats, MultiAlignCandidate, MultiCandView, MultiGroupKey, PosArena,
+    PosSlice, PosSlot, PrimerCount, QuantShard, SampleCounts, SampleMapStats,
 };
 pub use vbem::{
-    route_multimappers_to_stage2, route_multimappers_to_stage2_owned, solve_cc_vbem, VbemConfig,
-    VbemResult,
+    route_apa_multimappers_owned, route_multimappers_to_stage2, route_multimappers_to_stage2_owned,
+    solve_cc_vbem, VbemConfig, VbemResult,
 };
 pub(crate) use vbem::{VbemCcGraph, WeightedEc};

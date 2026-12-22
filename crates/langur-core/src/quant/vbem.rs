@@ -3,9 +3,10 @@
 //! and deterministic Stage 1 -> Stage 2 multi-mapper routing).
 
 use crate::index::MmapIndex;
+use crate::quant::apa::{ApaIndex, APA_SEG_NONE};
 use crate::quant::bias::BiasModel;
 use crate::quant::shard::{
-    is_node_path_compatible, MultiCandView, MultiGroupKey, SampleCounts,
+    is_node_path_compatible, ApaMultiKey, MultiCandView, MultiGroupKey, SampleCounts,
 };
 use genomics_core::stats::{digamma, ln_gamma};
 use rayon::prelude::*;
@@ -4065,6 +4066,167 @@ pub fn route_multimappers_to_stage2_owned(
     (final_nodes, final_edges, final_double_jnc)
 }
 
+/// Compute per-entry APA multi-mapper shares where each unique `(gene_id, path_5p, path_3p)`
+/// candidate contributes its Stage-1 VBEM weight **once** (matching Stage-2 splicing shares
+/// identically), and any candidate hitting `m > 1` distinct APA segments splits its single VBEM
+/// share equally (`share / m`) across those `m` segments.
+#[inline]
+fn compute_apa_group_shares(
+    idx: &MmapIndex,
+    group: &MultiGroupKey,
+    total_w: f64,
+    vbem: &VbemResult,
+) -> SmallVec<[f64; 3]> {
+    // Fast check: contiguous duplicate `(gene_id, path_5p, path_3p)` only occur when a direct
+    // caller supplies multiple distinct APA segments on the exact same node path.
+    let mut has_dup_cand = false;
+    let mut prev_cand: Option<MultiCandView<'_>> = None;
+    for cand in group.iter_candidates() {
+        if let Some(p) = prev_cand {
+            if p.gene_id == cand.gene_id
+                && p.path_5p == cand.path_5p
+                && p.path_3p == cand.path_3p
+            {
+                has_dup_cand = true;
+                break;
+            }
+        }
+        prev_cand = Some(cand);
+    }
+    if !has_dup_cand {
+        return compute_group_shares(idx, group, total_w, vbem);
+    }
+
+    // Group contiguous runs of identical `(gene_id, path_5p, path_3p)` candidates.
+    let mut unique_cands: SmallVec<[MultiCandView<'_>; 3]> = SmallVec::new();
+    let mut run_lens: SmallVec<[usize; 3]> = SmallVec::new();
+    for cand in group.iter_candidates() {
+        if let Some(last) = unique_cands.last() {
+            if last.gene_id == cand.gene_id
+                && last.path_5p == cand.path_5p
+                && last.path_3p == cand.path_3p
+            {
+                *run_lens.last_mut().unwrap() += 1;
+                continue;
+            }
+        }
+        unique_cands.push(cand);
+        run_lens.push(1);
+    }
+
+    let n_unique = unique_cands.len();
+    let mut uniq_weights: SmallVec<[f64; 3]> = SmallVec::with_capacity(n_unique);
+    let mut all_tx_matched = true;
+    let mut tx_w_sum = 0.0f64;
+    for &cand in &unique_cands {
+        match compatible_tx_tpm_sum(idx, cand, &vbem.tx_tpm) {
+            Some(w) => {
+                uniq_weights.push(w);
+                tx_w_sum += w;
+            }
+            None => {
+                all_tx_matched = false;
+                break;
+            }
+        }
+    }
+
+    if !all_tx_matched || tx_w_sum <= 0.0 {
+        uniq_weights.clear();
+        let mut gene_w_sum = 0.0f64;
+        for &cand in &unique_cands {
+            let gw = vbem.gene_tpm[cand.gene_id as usize];
+            uniq_weights.push(gw);
+            gene_w_sum += gw;
+        }
+        if gene_w_sum > 0.0 {
+            for w in &mut uniq_weights {
+                *w = total_w * (*w / gene_w_sum);
+            }
+        } else {
+            let share = total_w / (n_unique as f64);
+            uniq_weights.fill(share);
+        }
+    } else {
+        for w in &mut uniq_weights {
+            *w = total_w * (*w / tx_w_sum);
+        }
+    }
+
+    let total_entries: usize = run_lens.iter().sum();
+    let mut out: SmallVec<[f64; 3]> = SmallVec::with_capacity(total_entries);
+    for (&share_u, &m) in uniq_weights.iter().zip(run_lens.iter()) {
+        let per_seg = share_u / (m as f64);
+        for _ in 0..m {
+            out.push(per_seg);
+        }
+    }
+    out
+}
+
+/// Deterministic Stage 1 -> Stage 2b APA multi-mapper routing:
+/// Drains `counts.apa_multi_groups`, distributes each multi-mapper group across its unique
+/// candidate alignments using converged Stage-1 VBEM posteriors (splitting a candidate's share
+/// evenly when it spans multiple distinct APA segments), and scatters non-negligible shares
+/// (`> 1e-9`) in canonical key order into `counts.apa_counts`.
+///
+/// Guarantees strict `-t` bitwise determinism and leaves non-overlapping genes with zero
+/// multi-mapping 3'-UTR reads untouched.
+pub fn route_apa_multimappers_owned(
+    idx: &MmapIndex,
+    apa: &ApaIndex,
+    counts: &mut SampleCounts,
+    vbem: &VbemResult,
+) {
+    let apa_multi = std::mem::take(&mut counts.apa_multi_groups);
+    if apa_multi.is_empty() {
+        return;
+    }
+    let multi_thread = rayon::current_num_threads() > 1 && apa_multi.len() >= 256;
+    let mut routed: Vec<(ApaMultiKey, SmallVec<[f64; 3]>)> = if multi_thread {
+        let mut v: Vec<(ApaMultiKey, SmallVec<[f64; 3]>)> = apa_multi
+            .into_par_iter()
+            .filter_map(|(key, cnt)| {
+                if cnt == 0 || key.group.is_empty() {
+                    return None;
+                }
+                let shares = compute_apa_group_shares(idx, &key.group, cnt as f64, vbem);
+                Some((key, shares))
+            })
+            .collect();
+        v.par_sort_unstable_by(|a, b| a.0.cmp_canonical(&b.0));
+        v
+    } else {
+        let mut v: Vec<(ApaMultiKey, SmallVec<[f64; 3]>)> = apa_multi
+            .into_iter()
+            .filter_map(|(key, cnt)| {
+                if cnt == 0 || key.group.is_empty() {
+                    return None;
+                }
+                let shares = compute_apa_group_shares(idx, &key.group, cnt as f64, vbem);
+                Some((key, shares))
+            })
+            .collect();
+        v.sort_unstable_by(|a, b| a.0.cmp_canonical(&b.0));
+        v
+    };
+
+    for (key, shares) in routed.drain(..) {
+        for ((cand, &seg_idx), &share) in key
+            .group
+            .iter_candidates()
+            .zip(key.segs.iter())
+            .zip(shares.iter())
+        {
+            if seg_idx != APA_SEG_NONE && share > 1e-9 {
+                if let Some((apa_idx, _)) = apa.get(cand.gene_id) {
+                    *counts.apa_counts.entry((apa_idx, seg_idx)).or_insert(0.0) += share;
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4174,5 +4336,142 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_route_apa_multimappers_does_not_double_weight_multi_segment_candidate() {
+        use crate::align::{AlignedNodeSeg, PairedAlignment, ReadAlignment};
+        use crate::index::{build_index_from_files, DecoyMode, IndexBuildConfig};
+        use crate::quant::apa::{build_apa_index, ApaConfig};
+        use crate::quant::shard::{QuantShard, ReadBiasObs};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa = dir.path().join("r.fa");
+        let gtf = dir.path().join("r.gtf");
+        let bed = dir.path().join("p.bed");
+        let idx_p = dir.path().join("r.lidx");
+        let mut seq = vec![b'C'; 10_000];
+        let bases = *b"ACGT";
+        let mut x = 0x1234_5678_9ABC_DEF0u64;
+        for (i, b) in seq.iter_mut().enumerate() {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let mut ch = bases[((x >> 32) & 3) as usize];
+            if i % 4 == 0 && ch == b'A' {
+                ch = b'G';
+            }
+            *b = ch;
+        }
+        seq[400..402].copy_from_slice(b"GT");
+        seq[998..1000].copy_from_slice(b"AG");
+        seq[5400..5402].copy_from_slice(b"GT");
+        seq[5998..6000].copy_from_slice(b"AG");
+        std::fs::write(&fa, format!(">chr1\n{}\n", std::str::from_utf8(&seq).unwrap())).unwrap();
+        std::fs::write(
+            &gtf,
+            "chr1\tsim\texon\t201\t400\t.\t+\t.\tgene_id \"GENE_A\"; transcript_id \"TA\";\n\
+             chr1\tsim\texon\t1001\t2500\t.\t+\t.\tgene_id \"GENE_A\"; transcript_id \"TA\";\n\
+             chr1\tsim\texon\t5201\t5400\t.\t+\t.\tgene_id \"GENE_B\"; transcript_id \"TB\";\n\
+             chr1\tsim\texon\t6001\t7500\t.\t+\t.\tgene_id \"GENE_B\"; transcript_id \"TB\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &bed,
+            "chr1\t1499\t1500\tA1\t100\t+\nchr1\t1999\t2000\tA2\t100\t+\nchr1\t2499\t2500\tA3\t100\t+\n\
+             chr1\t6499\t6500\tB1\t100\t+\nchr1\t6999\t7000\tB2\t100\t+\nchr1\t7499\t7500\tB3\t100\t+\n",
+        )
+        .unwrap();
+        let icfg = IndexBuildConfig {
+            decoy_mode: DecoyMode::None,
+            ..Default::default()
+        };
+        build_index_from_files(&fa, &gtf, &idx_p, &icfg).unwrap();
+        let idx = MmapIndex::open(&idx_p).unwrap();
+        let apa = build_apa_index(
+            &idx,
+            &ApaConfig {
+                enabled: true,
+                pas_bed: Some(bed),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mk_aln = |gene_id: u32, offset: u32| ReadAlignment {
+            gene_id,
+            read_is_sense: true,
+            soft_left: 0,
+            soft_right: 0,
+            score: 200,
+            segs: smallvec::smallvec![AlignedNodeSeg {
+                node_id: 1,
+                node_offset: offset,
+                ref_len: 100,
+                read_len: 100,
+                matches: 100,
+                mismatches: 0,
+                indels: 0,
+            }],
+            has_circ: false,
+            adapter_rescued: false,
+        };
+        let mk_pair = |gene_id: u32, offset: u32, tx_id: u32| PairedAlignment {
+            gene_id,
+            mate_5p: mk_aln(gene_id, offset),
+            mate_3p: mk_aln(gene_id, offset + 20),
+            r1_is_5p: true,
+            score: 400,
+            frag_len: Some(120),
+            compat_txs: smallvec::smallvec![tx_id],
+            compat_flens: smallvec::smallvec![120],
+        };
+        let vbem_eq = VbemResult {
+            tx_counts: vec![100.0, 100.0],
+            tx_tpm: vec![100.0, 100.0],
+            tx_eff_len: vec![1500.0, 1500.0],
+            gene_counts: vec![100.0, 100.0],
+            gene_tpm: vec![100.0, 100.0],
+            num_components: 1,
+            total_iters: 1,
+        };
+
+        // SE: 2 equal-TPM genes, GENE_A hits seg0+seg1, GENE_B hits seg0 -> 50.0 (25+25) vs 50.0
+        let mut sh = QuantShard::new_gc_only();
+        let (a0, a1, b0) = (mk_aln(0, 150), mk_aln(0, 650), mk_aln(1, 150));
+        for _ in 0..100 {
+            sh.record_single_multi_with_apa(
+                &idx,
+                &[a0.clone(), a1.clone(), b0.clone()],
+                ReadBiasObs::None,
+                Some(&apa),
+            );
+        }
+        let mut sc = SampleCounts::with_index_capacity(&idx);
+        sc.merge_shard(sh);
+        route_apa_multimappers_owned(&idx, &apa, &mut sc, &vbem_eq);
+        assert!((sc.apa_counts[&(0, 0)] - 25.0).abs() < 1e-9);
+        assert!((sc.apa_counts[&(0, 1)] - 25.0).abs() < 1e-9);
+        assert!((sc.apa_counts[&(1, 0)] - 50.0).abs() < 1e-9);
+
+        // PE: 2 equal-TPM genes, GENE_A hits seg0+1+2, GENE_B hits seg0 -> 50.0 vs 50.0
+        let mut sh_pe = QuantShard::new_gc_only();
+        let (pa0, pa1, pa2, pb0) = (
+            mk_pair(0, 150, 0),
+            mk_pair(0, 650, 0),
+            mk_pair(0, 1150, 0),
+            mk_pair(1, 150, 1),
+        );
+        for _ in 0..100 {
+            sh_pe.record_paired_multi_with_apa(
+                &[pa0.clone(), pa1.clone(), pa2.clone(), pb0.clone()],
+                ReadBiasObs::None,
+                Some(&apa),
+            );
+        }
+        let mut sc_pe = SampleCounts::with_index_capacity(&idx);
+        sc_pe.merge_shard(sh_pe);
+        route_apa_multimappers_owned(&idx, &apa, &mut sc_pe, &vbem_eq);
+        let apa_a: f64 = (0..3).map(|s| sc_pe.apa_counts[&(0, s)]).sum();
+        assert!((apa_a - 50.0).abs() < 1e-9);
+        assert!((sc_pe.apa_counts[&(1, 0)] - 50.0).abs() < 1e-9);
     }
 }

@@ -81,6 +81,9 @@ const APA_CAL_MIN_TX_LEN: u32 = 1500;
 const APA_END_MIN_CAL_READS: f64 = 2000.0;
 /// High-bit tag in `ApaIndex::gene_to_apa` distinguishing single-PAS calibration genes from multi-PAS APA genes.
 const SINGLE_PAS_TAG: u32 = 1u32 << 31;
+/// Sentinel segment index indicating an alignment candidate does not land in a multi-PAS
+/// terminal-exon block (valid segment indices are strictly `< MAX_PAS_PER_GENE = 64`).
+pub const APA_SEG_NONE: u8 = u8::MAX;
 
 /// Per-shard / per-sample accumulator for the empirical 3'-end coverage curve `w(d_3')`.
 #[derive(Clone, Debug)]
@@ -1287,6 +1290,126 @@ pub fn build_apa_index(idx: &MmapIndex, cfg: &ApaConfig) -> Result<ApaIndex> {
     })
 }
 
+/// Resolve a paired-end alignment to its `(apa_gene_idx, seg_idx)` in a multi-PAS
+/// `TUTR`/`ALE`/`Composite` terminal-exon block, or `None` if circular, non-multi-PAS, or
+/// outside the terminal-exon block.
+#[inline]
+pub fn resolve_paired_apa_segment(apa: &ApaIndex, pair: &PairedAlignment) -> Option<(u32, u8)> {
+    if pair.mate_5p.has_circ || pair.mate_3p.has_circ {
+        return None;
+    }
+    let (apa_idx, ag) = apa.get(pair.gene_id)?;
+    if ag.blocks.len() == 1 {
+        let b = &ag.blocks[0];
+        let mut hi = 0u32;
+        for seg in pair.mate_5p.segs.iter().chain(pair.mate_3p.segs.iter()) {
+            if seg.node_id > b.u_end {
+                return None;
+            }
+            if let Some(s) = b.node_pos_in_block(seg.node_id, seg.node_offset) {
+                let e = s.saturating_add(seg.ref_len).min(b.block_len);
+                if e > s {
+                    hi = hi.max(e);
+                }
+            }
+        }
+        if hi > 0 {
+            Some((apa_idx, b.local_segment_for_pos(hi - 1)))
+        } else {
+            None
+        }
+    } else {
+        let mut best_block: Option<(usize, u32)> = None;
+        let mut max_node_id = 0u16;
+        for seg in pair.mate_5p.segs.iter().chain(pair.mate_3p.segs.iter()) {
+            max_node_id = max_node_id.max(seg.node_id);
+            for (bi, b) in ag.blocks.iter().enumerate() {
+                if let Some(s) = b.node_pos_in_block(seg.node_id, seg.node_offset) {
+                    let e = s.saturating_add(seg.ref_len).min(b.block_len);
+                    if e > s {
+                        match best_block {
+                            Some((prev_bi, _)) if bi < prev_bi => {}
+                            Some((prev_bi, prev_hi)) if bi == prev_bi => {
+                                best_block = Some((bi, prev_hi.max(e)));
+                            }
+                            _ => {
+                                best_block = Some((bi, e));
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        let (bi, hi) = best_block?;
+        let b = &ag.blocks[bi];
+        if max_node_id > b.u_end {
+            return None;
+        }
+        Some((apa_idx, b.seg_start + b.local_segment_for_pos(hi - 1)))
+    }
+}
+
+/// Resolve a single-end alignment to its `(apa_gene_idx, seg_idx)` in a multi-PAS
+/// `TUTR`/`ALE`/`Composite` terminal-exon block, or `None` if circular, non-multi-PAS, or
+/// outside the terminal-exon block.
+#[inline]
+pub fn resolve_single_apa_segment(apa: &ApaIndex, aln: &ReadAlignment) -> Option<(u32, u8)> {
+    if aln.has_circ {
+        return None;
+    }
+    let (apa_idx, ag) = apa.get(aln.gene_id)?;
+    if ag.blocks.len() == 1 {
+        let b = &ag.blocks[0];
+        let mut hi = 0u32;
+        for seg in &aln.segs {
+            if seg.node_id > b.u_end {
+                return None;
+            }
+            if let Some(s) = b.node_pos_in_block(seg.node_id, seg.node_offset) {
+                let e = s.saturating_add(seg.ref_len).min(b.block_len);
+                if e > s {
+                    hi = hi.max(e);
+                }
+            }
+        }
+        if hi > 0 {
+            Some((apa_idx, b.local_segment_for_pos(hi - 1)))
+        } else {
+            None
+        }
+    } else {
+        let mut best_block: Option<(usize, u32)> = None;
+        let mut max_node_id = 0u16;
+        for seg in &aln.segs {
+            max_node_id = max_node_id.max(seg.node_id);
+            for (bi, b) in ag.blocks.iter().enumerate() {
+                if let Some(s) = b.node_pos_in_block(seg.node_id, seg.node_offset) {
+                    let e = s.saturating_add(seg.ref_len).min(b.block_len);
+                    if e > s {
+                        match best_block {
+                            Some((prev_bi, _)) if bi < prev_bi => {}
+                            Some((prev_bi, prev_hi)) if bi == prev_bi => {
+                                best_block = Some((bi, prev_hi.max(e)));
+                            }
+                            _ => {
+                                best_block = Some((bi, e));
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        let (bi, hi) = best_block?;
+        let b = &ag.blocks[bi];
+        if max_node_id > b.u_end {
+            return None;
+        }
+        Some((apa_idx, b.seg_start + b.local_segment_for_pos(hi - 1)))
+    }
+}
+
 /// Record a uniquely mapped paired-end fragment into `apa_counts` (for multi-PAS `TUTR`/`ALE`/`Composite`
 /// genes) or `end_profile` (for single-PAS calibration exons >= 1200 bp). Assigns by the fragment's
 /// 3'-most aligned coordinate inside the matching exclusive terminal-exon block.
@@ -1301,56 +1424,9 @@ pub fn record_paired_apa(
     if pair.mate_5p.has_circ || pair.mate_3p.has_circ {
         return;
     }
-    if let Some((apa_idx, ag)) = apa.get(pair.gene_id) {
-        if ag.blocks.len() == 1 {
-            let b = &ag.blocks[0];
-            let mut hi = 0u32;
-            for seg in pair.mate_5p.segs.iter().chain(pair.mate_3p.segs.iter()) {
-                if seg.node_id > b.u_end {
-                    return;
-                }
-                if let Some(s) = b.node_pos_in_block(seg.node_id, seg.node_offset) {
-                    let e = s.saturating_add(seg.ref_len).min(b.block_len);
-                    if e > s {
-                        hi = hi.max(e);
-                    }
-                }
-            }
-            if hi > 0 {
-                let seg_idx = b.local_segment_for_pos(hi - 1);
-                *out.entry((apa_idx, seg_idx)).or_insert(0.0) += weight;
-            }
-        } else {
-            let mut best_block: Option<(usize, u32)> = None;
-            let mut max_node_id = 0u16;
-            for seg in pair.mate_5p.segs.iter().chain(pair.mate_3p.segs.iter()) {
-                max_node_id = max_node_id.max(seg.node_id);
-                for (bi, b) in ag.blocks.iter().enumerate() {
-                    if let Some(s) = b.node_pos_in_block(seg.node_id, seg.node_offset) {
-                        let e = s.saturating_add(seg.ref_len).min(b.block_len);
-                        if e > s {
-                            match best_block {
-                                Some((prev_bi, _)) if bi < prev_bi => {}
-                                Some((prev_bi, prev_hi)) if bi == prev_bi => {
-                                    best_block = Some((bi, prev_hi.max(e)));
-                                }
-                                _ => {
-                                    best_block = Some((bi, e));
-                                }
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-            if let Some((bi, hi)) = best_block {
-                let b = &ag.blocks[bi];
-                if max_node_id > b.u_end {
-                    return;
-                }
-                let seg_idx = b.seg_start + b.local_segment_for_pos(hi - 1);
-                *out.entry((apa_idx, seg_idx)).or_insert(0.0) += weight;
-            }
+    if apa.get(pair.gene_id).is_some() {
+        if let Some((apa_idx, seg_idx)) = resolve_paired_apa_segment(apa, pair) {
+            *out.entry((apa_idx, seg_idx)).or_insert(0.0) += weight;
         }
     } else if let Some(sp) = apa.get_single_pas_cal(pair.gene_id) {
         let mut hi = 0u32;
@@ -1385,56 +1461,9 @@ pub fn record_single_apa(
     if aln.has_circ {
         return;
     }
-    if let Some((apa_idx, ag)) = apa.get(aln.gene_id) {
-        if ag.blocks.len() == 1 {
-            let b = &ag.blocks[0];
-            let mut hi = 0u32;
-            for seg in &aln.segs {
-                if seg.node_id > b.u_end {
-                    return;
-                }
-                if let Some(s) = b.node_pos_in_block(seg.node_id, seg.node_offset) {
-                    let e = s.saturating_add(seg.ref_len).min(b.block_len);
-                    if e > s {
-                        hi = hi.max(e);
-                    }
-                }
-            }
-            if hi > 0 {
-                let seg_idx = b.local_segment_for_pos(hi - 1);
-                *out.entry((apa_idx, seg_idx)).or_insert(0.0) += weight;
-            }
-        } else {
-            let mut best_block: Option<(usize, u32)> = None;
-            let mut max_node_id = 0u16;
-            for seg in &aln.segs {
-                max_node_id = max_node_id.max(seg.node_id);
-                for (bi, b) in ag.blocks.iter().enumerate() {
-                    if let Some(s) = b.node_pos_in_block(seg.node_id, seg.node_offset) {
-                        let e = s.saturating_add(seg.ref_len).min(b.block_len);
-                        if e > s {
-                            match best_block {
-                                Some((prev_bi, _)) if bi < prev_bi => {}
-                                Some((prev_bi, prev_hi)) if bi == prev_bi => {
-                                    best_block = Some((bi, prev_hi.max(e)));
-                                }
-                                _ => {
-                                    best_block = Some((bi, e));
-                                }
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-            if let Some((bi, hi)) = best_block {
-                let b = &ag.blocks[bi];
-                if max_node_id > b.u_end {
-                    return;
-                }
-                let seg_idx = b.seg_start + b.local_segment_for_pos(hi - 1);
-                *out.entry((apa_idx, seg_idx)).or_insert(0.0) += weight;
-            }
+    if apa.get(aln.gene_id).is_some() {
+        if let Some((apa_idx, seg_idx)) = resolve_single_apa_segment(apa, aln) {
+            *out.entry((apa_idx, seg_idx)).or_insert(0.0) += weight;
         }
     } else if let Some(sp) = apa.get_single_pas_cal(aln.gene_id) {
         let mut hi = 0u32;
