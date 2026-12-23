@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.8.8
+
+Refines cohort-wide D3 active-span 3'-UTR APA trimming in `langur delta` (`delta/apa.rs`; zero changes to `quant` or `.apa.gz` schemas):
+* **`cohort_max_PAU < 0.02` outer-PAS trimming (`delta/apa.rs`):** Replaces the `1e-4` threshold (and single-read `seg_reads > 0` tail veto) with a cohort-blind `2%` cohort-max PAU floor matching the long-read empirical PAS cluster threshold, eliminating WUI compression from dead distal tails while preserving rare-group switches in imbalanced cohorts.
+* **Intron-budget-guarded `Composite` 5'-prefix trimming (`delta/apa.rs`):** Extends D3 trimming to `Composite` loci when the trimmed 5' prefix clears the `full_gspan - utr_span_bp` intron budget (`|rc[first_active] - rc[0]| > full_gspan - utr_span_bp` and `active_gspan <= utr_span_bp`, clearing the intron on 2-block loci and bounding any residual multi-block intron below the trimmed 5' exon span `E_1`), applying bounded exonic span-ratio `Inf_Var` scaling (`(utr_span_bp / active_span)^2`) while rejecting 3'-only trims that retain an upstream intron.
+* **Out-of-sample APA gains (zero null inflation):** On LongBench (`Shared-6`), lifts `PAS` ONT dRNA `ΔWUI r` (`0.7590 → 0.7752`) and `EB` F1 (`0.667 → 0.714`, `0` FPs) and `Discover` `ΔWUI r` (`0.7545 → 0.7709`), `EB` F1 (`0.735 → 0.787`), and `FDR` TPs (`25/0 → 33/0`); on ENCODE K562 *CPSF6* KD (`PAS`), increases shortened hits (`639 → 646`), cuts wrong-direction lengthened calls (`54 → 44`, `92.2% → 93.6%` shortened, `95.5%` TUTR, `96.5%` Top-200), and strengthens strict 3'-UTR *CPSF6* eCLIP enrichment (`OR = 2.73 → 2.87, p = 1.05e-5`); on mouse `GSE343502` *in vivo* `NEPC` vs. `DMSO`, adds `+39` lengthened genes (`876 → 917` sig at `95.2%` unidirectional lengthening); and holds **0.00 mean FPs** across 10 real human `5v5` `SRP045225` SCLC null splits (`FDR` and `EB`).
+
+---
+
 ## v1.8.7
 
 Ships all adversarial audit fixes across APA multi-mapper quantification, `NB-QLF` differential expression, mega-gene splice-graph reduction, and Empirical Bayes posterior calibration, and syncs minimum `genomics-rs` dependencies to **`0.4.4`**:

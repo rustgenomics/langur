@@ -423,16 +423,20 @@ pub fn read_apa_cohort(
     let mut metas = Vec::with_capacity(by_gene.len());
 
     for (_gene, (mut meta, _meta_src, mut obs)) in by_gene {
-        // D3: Bidirectional cohort-wide active-span trimming (strictly cross-sample consistent,
-        // TUTR only where genomic PAS distances equal exact exonic distances without introns):
-        // - Dead proximal heads: PASs 0..first_active with PAU <= 1e-4 in EVERY valid sample
-        //   (upstream CDS/noise sites anchoring w=0.0 and squashing Psi_Distal toward 1.0).
-        // - Dead distal tails: PASs (last_active+1)..K with 0 reads AND PAU <= 1e-4 in EVERY
-        //   valid sample (unexpressed 3'-UTR extensions stretching the denominator).
-        // Rescales WUI onto [first_active..=last_active], merges upstream prefix reads
-        // seg_reads[0..=first_active] into active segment 0 (exact Poisson likelihood), and
-        // re-estimates trimmed Inf_Var directly on the active TUTR segments.
-        if meta.apa_type == "TUTR" && meta.num_pas >= 3 {
+        // D3: Bidirectional cohort-wide active-span trimming (strictly cross-sample consistent):
+        // - Dead proximal heads: outer PASs with cohort-max PAU < 0.02 in EVERY valid sample
+        //   (upstream CDS/noise sites or unexpressed upstream ALE blocks squashing Psi_Distal).
+        // - Dead distal tails: outer PASs with cohort-max PAU < 0.02 in EVERY valid sample
+        //   (unexpressed 3'-UTR extensions or pinned block ends stretching the denominator).
+        // Applies directly to `TUTR` (`num_pas >= 3`), and to `Composite` (`num_pas >= 3`) when
+        // trimming the 5' prefix clears the `full_gspan - utr_span_bp` intron budget
+        // (`|rc[first_active] - rc[0]| > full_gspan - utr_span_bp` and `active_gspan <= utr_span_bp`,
+        // i.e. exact intron clearance for 2-block loci and `E_1 > I_2 + I_3` bounding any residual
+        // intron below the trimmed 5' exon span in multi-block loci), rescaling WUI and applying
+        // bounded exonic span-ratio `Inf_Var` scaling without merging upstream-ALE reads into seg 0.
+        const D3_ACTIVE_PAU_MIN: f64 = 0.02;
+        if (meta.apa_type == "TUTR" || meta.apa_type == "Composite") && meta.num_pas >= 3 {
+            let is_composite = meta.apa_type == "Composite";
             let k = meta.num_pas;
             let mut ref_coords: Option<&[u32]> = None;
             let mut can_trim = true;
@@ -442,7 +446,7 @@ pub fn read_apa_cohort(
                 if !is_valid_sample(v) {
                     continue;
                 }
-                if v.apa_type != "TUTR"
+                if v.apa_type != meta.apa_type
                     || v.pas_coords.len() != k
                     || v.seg_reads.len() != k
                     || v.pas_paus.len() != k
@@ -472,7 +476,7 @@ pub fn read_apa_cohort(
                     ref_coords = Some(v.pas_coords.as_slice());
                 }
                 for (m, &pau) in v.pas_paus.iter().enumerate().take(k) {
-                    if pau > 1e-4 {
+                    if pau >= D3_ACTIVE_PAU_MIN {
                         if m < first_active {
                             first_active = m;
                         }
@@ -480,7 +484,7 @@ pub fn read_apa_cohort(
                     }
                 }
                 for m in (0..k).rev() {
-                    if v.seg_reads[m] > 0.0 || v.pas_paus[m] > 1e-4 {
+                    if v.pas_paus[m] >= D3_ACTIVE_PAU_MIN {
                         if m > last_active {
                             last_active = m;
                         }
@@ -496,29 +500,52 @@ pub fn read_apa_cohort(
                     let all_active_pos = obs.iter().flatten().filter(|v| is_valid_sample(v)).all(|v| {
                         v.pas_paus[first_active..=last_active].iter().sum::<f64>() > 0.0
                     });
-                    let full_span = rc[k - 1].abs_diff(rc[0]) as f64;
-                    let active_span = rc[last_active].abs_diff(rc[first_active]) as f64;
-                    if all_active_pos && active_span >= 1.0 && full_span > active_span {
+                    let full_gspan = rc[k - 1].abs_diff(rc[0]);
+                    let active_gspan = rc[last_active].abs_diff(rc[first_active]);
+                    let span_ok = if is_composite {
+                        let intron_budget = full_gspan.saturating_sub(meta.utr_span_bp);
+                        intron_budget > 0
+                            && first_active > 0
+                            && rc[first_active].abs_diff(rc[0]) > intron_budget
+                            && active_gspan >= 1
+                            && active_gspan <= meta.utr_span_bp
+                            && active_gspan < full_gspan
+                    } else {
+                        active_gspan >= 1 && full_gspan > active_gspan
+                    };
+                    let active_span = active_gspan as f64;
+                    if all_active_pos && span_ok {
                         let is_inc = rc[1] > rc[0];
-                        let seg0_len = parse_coord_span(&meta.coord)
-                            .and_then(|(gs, ge)| {
-                                if is_inc && gs <= rc[0] && rc[last_active] <= ge {
-                                    Some(rc[0].saturating_sub(gs).saturating_add(1).max(1))
-                                } else if !is_inc && gs <= rc[last_active] && rc[0] <= ge {
-                                    Some(ge.saturating_sub(rc[0]).saturating_add(1).max(1))
-                                } else {
-                                    None
-                                }
-                            })
-                            .unwrap_or(200);
+                        let seg0_len = if is_composite {
+                            200
+                        } else {
+                            parse_coord_span(&meta.coord)
+                                .and_then(|(gs, ge)| {
+                                    if is_inc && gs <= rc[0] && rc[last_active] <= ge {
+                                        Some(rc[0].saturating_sub(gs).saturating_add(1).max(1))
+                                    } else if !is_inc && gs <= rc[last_active] && rc[0] <= ge {
+                                        Some(ge.saturating_sub(rc[0]).saturating_add(1).max(1))
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .unwrap_or(200)
+                        };
                         let active_k = last_active - first_active + 1;
+                        let anchor_coord = if is_composite { rc[first_active] } else { rc[0] };
                         let active_offsets: Vec<u32> = (first_active..=last_active)
-                            .map(|m| seg0_len.saturating_add(rc[m].abs_diff(rc[0])))
+                            .map(|m| seg0_len.saturating_add(rc[m].abs_diff(anchor_coord)))
                             .collect();
-                        let active_eff_len = if !opts.ignore_inf_var {
+                        let active_eff_len = if !opts.ignore_inf_var && !is_composite {
                             build_apa_eff_len_matrix(&active_offsets, 0.0, 1000, None)
                         } else {
                             Vec::new()
+                        };
+                        let comp_var_scale = if is_composite && active_span > 0.0 {
+                            let alpha = (meta.utr_span_bp as f64 / active_span).clamp(1.0, 4.0);
+                            alpha * alpha
+                        } else {
+                            1.0
                         };
                         let gene_hash = fnv1a_hash_str(&meta.gene);
                         let mut active_seg_reads = vec![0.0f64; active_k];
@@ -538,31 +565,41 @@ pub fn read_apa_cohort(
                             }
                             v.psi_distal = wui.clamp(0.0, 1.0);
                             if !opts.ignore_inf_var {
-                                active_seg_reads[0] = v.seg_reads[..=first_active].iter().sum();
-                                for (dst, &src) in active_seg_reads[1..]
-                                    .iter_mut()
-                                    .zip(v.seg_reads[first_active + 1..=last_active].iter())
-                                {
-                                    *dst = src;
-                                }
-                                let active_seg_sum: f64 = active_seg_reads.iter().sum();
-                                if active_seg_sum >= 1.0 {
-                                    v.inf_var = estimate_apa_inf_var(
-                                        &active_seg_reads,
-                                        &active_eff_len,
-                                        &active_offsets,
-                                        0xA5A5_1337u64 ^ (j as u64),
-                                        gene_hash as u32,
-                                    );
+                                if is_composite {
+                                    // For Composite loci, `meta.coord` spans multiple exons+introns so
+                                    // the downstream terminal exon's true `seg0_len` is not in `.apa.gz`;
+                                    // scale the original bootstrap variance directly by the exonic span ratio
+                                    // `(utr_span_bp / active_span)^2` (bounded, preserving exact segment lengths).
+                                    if v.inf_var.is_finite() && v.inf_var > 0.0 {
+                                        v.inf_var = (v.inf_var * comp_var_scale).min(0.25);
+                                    }
                                 } else {
-                                    v.inf_var = 0.25;
+                                    active_seg_reads[0] = v.seg_reads[..=first_active].iter().sum();
+                                    for (dst, &src) in active_seg_reads[1..]
+                                        .iter_mut()
+                                        .zip(v.seg_reads[first_active + 1..=last_active].iter())
+                                    {
+                                        *dst = src;
+                                    }
+                                    let active_seg_sum: f64 = active_seg_reads.iter().sum();
+                                    if active_seg_sum >= 1.0 {
+                                        v.inf_var = estimate_apa_inf_var(
+                                            &active_seg_reads,
+                                            &active_eff_len,
+                                            &active_offsets,
+                                            0xA5A5_1337u64 ^ (j as u64),
+                                            gene_hash as u32,
+                                        );
+                                    } else {
+                                        v.inf_var = 0.25;
+                                    }
                                 }
                             }
                         }
                         meta.num_pas = active_k;
                         meta.proximal_pas = rc[first_active];
                         meta.distal_pas = rc[last_active];
-                        meta.utr_span_bp = rc[last_active].abs_diff(rc[first_active]);
+                        meta.utr_span_bp = active_gspan;
                     }
                 }
             }
@@ -1591,5 +1628,68 @@ mod tests {
             lines[0]
         );
         assert_eq!(lines[0].split('\t').count(), lines[1].split('\t').count());
+    }
+
+    #[test]
+    fn test_apa_d3_two_percent_trim_and_composite_intron_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let hdr = "Gene\tGene_Name\tCoord\tStrand\tNum_PAS\tProximal_PAS\tDistal_PAS\tUTR_Span_bp\tPsi_Distal\tPAU_Proximal\tPAU_Distal\tTotal_Reads\tSeg_Reads\tInf_Var\tPAS_Coords\tPAS_PAUs\tAPA_Type\n";
+
+        let mut ga = Vec::new();
+        let mut gb = Vec::new();
+        for rep in 0..4usize {
+            let mut body = String::from(hdr);
+            // 1) G_TAIL_NOISE: TUTR with dead 10 kb distal tail carrying stray reads (seg_reads=4.0)
+            //    but cohort-max PAU=0.015 < 0.02 -> MUST trim tail to [1000, 2000] (Num_PAS=2, span=1000).
+            let (p0, p1) = if rep < 2 { (0.785, 0.200) } else { (0.185, 0.800) };
+            body.push_str(&format!(
+                "G_TAIL_NOISE\tTailN\tchr1:801-12000\t+\t3\t1000\t12000\t11000\t0.04000\t{p0:.5}\t0.01500\t300.0\t150.0,146.0,4.0\t0.001000\t1000,2000,12000\t{p0:.5},{p1:.5},0.01500\tTUTR\n"
+            ));
+            // 2) G_KEEP_3PCT: TUTR where distal tail reaches PAU=0.03 >= 0.02 in one sample -> MUST NOT trim (Num_PAS=3).
+            let p2_keep = if rep == 3 { 0.030 } else { 0.005 };
+            let p1_keep = 0.500 - p2_keep;
+            body.push_str(&format!(
+                "G_KEEP_3PCT\tKeep3\tchr1:20801-32000\t+\t3\t21000\t32000\t11000\t0.05000\t0.50000\t{p2_keep:.5}\t300.0\t150.0,140.0,10.0\t0.001000\t21000,22000,32000\t0.50000,{p1_keep:.5},{p2_keep:.5}\tTUTR\n"
+            ));
+            // 3) G_COMP_UP: Composite with dead upstream ALE (100 kb intron, max_PAU=0.008 < 0.02)
+            //    and active 1,000 bp terminal TUTR exon (utr_span_bp=1600, full_gspan=101000, intron=99400).
+            //    Trimming site 0 clears the entire intron budget (100000 > 99400) -> MUST trim to Num_PAS=2, span=1000.
+            let (cp1, cp2) = if rep < 2 { (0.792, 0.200) } else { (0.192, 0.800) };
+            body.push_str(&format!(
+                "G_COMP_UP\tCompUp\tchr1:50001-152000\t+\t3\t51000\t152000\t1600\t0.40000\t0.00800\t{cp2:.5}\t300.0\t5.0,150.0,145.0\t0.001000\t51000,151000,152000\t0.00800,{cp1:.5},{cp2:.5}\tComposite\n"
+            ));
+            // 4) G_COMP_3ONLY: Composite with active upstream ALE (PAU=0.30) and dead 3' tail (PAU=0.005).
+            //    first_active == 0 leaves the upstream intron inside [0..=1] -> MUST NOT trim (Num_PAS=3).
+            body.push_str(
+                "G_COMP_3ONLY\tComp3\tchr1:200001-210000\t+\t3\t201000\t210000\t6000\t0.50000\t0.30000\t0.00500\t300.0\t100.0,198.0,2.0\t0.001000\t201000,206000,210000\t0.30000,0.69500,0.00500\tComposite\n",
+            );
+            let p = dir.path().join(format!("D{rep}.apa.gz"));
+            write_gz(&p, &body);
+            if rep < 2 { ga.push(p); } else { gb.push(p); }
+        }
+
+        let design = build_two_group_design(ga, gb, "A", "B").unwrap();
+        let (events, metas) = read_apa_cohort(&design.files, &design, &ApaDeltaOptions::default()).unwrap();
+        let idx_of = |g: &str| metas.iter().position(|m| m.gene == g).unwrap();
+
+        // 1) G_TAIL_NOISE trimmed cleanly despite stray seg_reads=4.0
+        let i_tn = idx_of("G_TAIL_NOISE");
+        assert_eq!(metas[i_tn].num_pas, 2);
+        assert_eq!((metas[i_tn].proximal_pas, metas[i_tn].distal_pas, metas[i_tn].utr_span_bp), (1000, 2000, 1000));
+        assert!((events[i_tn].psi[0] - (0.200 / 0.985)).abs() < 1e-4);
+        assert!((events[i_tn].psi[2] - (0.800 / 0.985)).abs() < 1e-4);
+
+        // 2) G_KEEP_3PCT preserved because one sample hits 3% >= 2%
+        assert_eq!(metas[idx_of("G_KEEP_3PCT")].num_pas, 3);
+
+        // 3) G_COMP_UP trimmed cleanly to terminal TUTR exon with bounded span-ratio Inf_Var
+        let i_cu = idx_of("G_COMP_UP");
+        assert_eq!(metas[i_cu].num_pas, 2);
+        assert_eq!((metas[i_cu].proximal_pas, metas[i_cu].distal_pas, metas[i_cu].utr_span_bp), (151000, 152000, 1000));
+        assert!((events[i_cu].psi[0] - (0.200 / 0.992)).abs() < 1e-4);
+        assert!((events[i_cu].psi[2] - (0.800 / 0.992)).abs() < 1e-4);
+
+        // 4) G_COMP_3ONLY NOT trimmed (intron still present inside [0..=1])
+        assert_eq!(metas[idx_of("G_COMP_3ONLY")].num_pas, 3);
     }
 }
