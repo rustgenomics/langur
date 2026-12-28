@@ -1,4 +1,4 @@
-//! Streaming FASTQ/FASTA reader backed by `genomics_core::io::fastq` (`zlib-ng` + persistent
+//! Streaming FASTQ/FASTA reader backed by `genomics_core::io::fastq` (`zlib-rs` + persistent
 //! zero-spawn 2-thread R1+R2 decompression + automatic `>` FASTA sniffing) with `FastFastqReader`
 //! and `FastFastaReader` fallbacks for `--sam` raw QNAME/QUAL retention, delivering recycled
 //! flat-buffer read batches for deterministic `rayon` waves.
@@ -175,7 +175,7 @@ fn open_raw_stream(path: &Path, force_gz: bool) -> Result<BufReader<Box<dyn Read
 
     if is_gz {
         if seekable {
-            // Direct in-process `flate2::bufread::MultiGzDecoder` (`zlib-ng`) over a 512 KB
+            // Direct in-process `flate2::bufread::MultiGzDecoder` (`zlib-rs`) over a 512 KB
             // `BufReader` avoids double-buffering and Unix pipe/subprocess overhead.
             let dec = MultiGzDecoder::new(BufReader::with_capacity(512 * 1024, f));
             return Ok(BufReader::with_capacity(STREAM_BUF_BYTES, Box::new(dec)));
@@ -714,7 +714,7 @@ impl FastFastaReader {
 
 /// Spawn a background producer thread streaming `(FastqChunk, FastqChunk)` pairs from
 /// `genomics_core::io::fastq::PairedFastqReader` (persistent zero-spawn 2-thread R1+R2
-/// `zlib-ng` decompression when `r2_path` is `Some`, or `--interleaved` when `None`,
+/// `zlib-rs` decompression when `r2_path` is `Some`, or `--interleaved` when `None`,
 /// supporting plain/gzip FASTQ & FASTA, stdin `-`, FIFOs, multi-lane paths, and `force_gz`),
 /// filling bounded waves via [`PairedFastqReader::fill_seq_wave_unchecked`] and recycling
 /// pre-allocated chunk capacities via zero-copy `SeqChunk` buffer swaps.

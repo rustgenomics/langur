@@ -1688,7 +1688,7 @@ fn quantify_sample_inner(
     const MAX_ACTIVE_WAVES: usize = 2;
 
     // 1. 3-stage streaming overlapped pipeline:
-    //    - Stage A: Concurrent flat-buffer R1/R2 `zlib-ng` decompression streaming individual chunks
+    //    - Stage A: Concurrent flat-buffer R1/R2 `zlib-rs` decompression streaming individual chunks
     //    - Stage B: Immediate `rayon` chunk dispatch + incremental deterministic binary-tree reduction
     //               with early Wave-0 primer unlock and overlapped Wave k reduction / Wave k+1 alignment
     //    - Stage C: Dedicated merger thread collapses Wave 0 hexamers and merges waves in strict order

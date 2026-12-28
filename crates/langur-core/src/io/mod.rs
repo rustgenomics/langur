@@ -1,4 +1,4 @@
-//! High-throughput FASTQ (`zlib-ng`) streaming, parallel RFC 1952 multi-member
+//! High-throughput FASTQ (`zlib-rs`) streaming, parallel RFC 1952 multi-member
 //! gzip output writers (`.psi.gz`, `.tpm.gz`, `.jnc.gz`, `.map.gz`), SAM output,
 //! and end-to-end `quantify_sample` / `--batch` pipeline orchestration.
 

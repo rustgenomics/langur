@@ -39,7 +39,7 @@ cargo test --workspace   # 222 tests (including 6 proptest suites)
 ./target/release/langur --help
 ```
 
-Prebuilt Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) binaries are attached to [GitHub Releases](https://github.com/rustgenomics/langur/releases). Built-in `zlib-ng` streams `.fq.gz` and SAMv1 BGZF directly in-process.
+Prebuilt Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) binaries are attached to [GitHub Releases](https://github.com/rustgenomics/langur/releases). Built-in pure-Rust SIMD `zlib-rs` streams `.fq.gz` and SAMv1 BGZF directly in-process.
 
 ---
 
