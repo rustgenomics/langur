@@ -3247,3 +3247,182 @@ fn test_cli_qc_alignment_free_smoke_and_determinism() {
         .expect("run langur qc conflict");
     assert!(!st_conflict.status.success(), "-2 and --interleaved must conflict");
 }
+
+#[test]
+fn test_cli_discover_interleaved_fastq_and_fasta_stdin_parity() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = std::env::temp_dir().join(format!("langur_cli_disc_ilv_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // Deterministic 4 kb genome with cryptic exon 401..460 (intron 301..400 GT..AG)
+    // and unannotated proximal PAS at 1300 inside 3' UTR (601..2600).
+    let mut seq = vec![b'C'; 4000];
+    let bases = *b"ACGT";
+    let mut x = 0x5555_9999_1234_ABCD_u64;
+    for b in &mut seq {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *b = bases[((x >> 32) & 3) as usize];
+    }
+    seq[300..302].copy_from_slice(b"GT");
+    seq[398..400].copy_from_slice(b"AG");
+    seq[1260..1295].copy_from_slice(b"CGTCGTCGTCGTCGTCGTCGTCGTCGTCGTCGTCG");
+    seq[1275..1281].copy_from_slice(b"AATAAA");
+    seq[1300..1320].copy_from_slice(b"CGTCGTCGTCGTCGTCGTCG");
+    let seq_s = String::from_utf8(seq).unwrap();
+
+    let revcomp = |s: &str| -> String {
+        s.bytes()
+            .rev()
+            .map(|b| match b {
+                b'A' => 'T',
+                b'T' => 'A',
+                b'C' => 'G',
+                b'G' => 'C',
+                _ => 'N',
+            })
+            .collect()
+    };
+
+    let fa = dir.join("g.fa");
+    let gtf = dir.join("g.gtf");
+    let idx = dir.join("g.lidx");
+    fs::write(&fa, format!(">chr1\n{seq_s}\n")).unwrap();
+    fs::write(
+        &gtf,
+        "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; gene_name \"DISC_ILV\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t601\t2600\t.\t+\t.\tgene_id \"G1\"; gene_name \"DISC_ILV\"; transcript_id \"T1\";\n",
+    )
+    .unwrap();
+
+    let st_idx = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["-x"])
+        .arg(&idx)
+        .args(["-k", "13", "-w", "5", "--no-decoys"])
+        .output()
+        .expect("run langur index");
+    assert!(st_idx.status.success(), "index failed: {}", String::from_utf8_lossy(&st_idx.stderr));
+
+    let q100 = "I".repeat(100);
+    let polya = "A".repeat(20);
+    let r1_sj = format!("{}{}", &seq_s[240..300], &seq_s[400..440]);
+    let r2_sj = revcomp(&seq_s[620..720]);
+    let r1_pas = format!("{}{}", &seq_s[1220..1300], polya);
+    let r2_pas = revcomp(&seq_s[1050..1150]);
+    let r1_body = &seq_s[700..800];
+    let r2_body = revcomp(&seq_s[820..920]);
+
+    let mut fq1 = String::new();
+    let mut fq2 = String::new();
+    let mut fq_ilv = String::new();
+    let mut fa_ilv = String::new();
+    let mut push_pair = |name: &str, s1: &str, s2: &str| {
+        fq1.push_str(&format!("@{name}/1\n{s1}\n+\n{q100}\n"));
+        fq2.push_str(&format!("@{name}/2\n{s2}\n+\n{q100}\n"));
+        fq_ilv.push_str(&format!("@{name}/1\n{s1}\n+\n{q100}\n@{name}/2\n{s2}\n+\n{q100}\n"));
+        fa_ilv.push_str(&format!(">{name}/1\n{s1}\n>{name}/2\n{s2}\n"));
+    };
+    for i in 0..5 {
+        push_pair(&format!("sj_{i}"), &r1_sj, &r2_sj);
+        push_pair(&format!("pa_{i}"), &r1_pas, &r2_pas);
+    }
+    for i in 0..20 {
+        push_pair(&format!("bd_{i}"), r1_body, &r2_body);
+    }
+
+    let r1_p = dir.join("r1.fq");
+    let r2_p = dir.join("r2.fq");
+    let ilv_p = dir.join("interleaved.fq");
+    fs::write(&r1_p, &fq1).unwrap();
+    fs::write(&r2_p, &fq2).unwrap();
+    fs::write(&ilv_p, &fq_ilv).unwrap();
+
+    // 1. Reference separate R1 + R2 discovery
+    let ref_sj = dir.join("ref.sj.tsv");
+    let ref_pas = dir.join("ref.pas.bed");
+    let st_ref = Command::new(langur_bin())
+        .args(["-t", "2", "discover", "-x"])
+        .arg(&idx)
+        .args(["--fasta"])
+        .arg(&fa)
+        .args(["--stranded", "fr", "--min-reads", "3", "-o"])
+        .arg(&ref_sj)
+        .args(["--pas-out"])
+        .arg(&ref_pas)
+        .arg(&r1_p)
+        .arg(&r2_p)
+        .output()
+        .expect("run discover separate");
+    assert!(st_ref.status.success(), "separate discover failed: {}", String::from_utf8_lossy(&st_ref.stderr));
+    let ref_sj_bytes = fs::read(&ref_sj).unwrap();
+    let ref_pas_bytes = fs::read(&ref_pas).unwrap();
+    assert!(String::from_utf8_lossy(&ref_sj_bytes).contains("chr1\t301\t400\t+"));
+    assert!(String::from_utf8_lossy(&ref_pas_bytes).contains("chr1:1300:+"));
+
+    // 2. Interleaved FASTQ file (`--interleaved interleaved.fq`)
+    let ilv_sj = dir.join("ilv.sj.tsv");
+    let ilv_pas = dir.join("ilv.pas.bed");
+    let st_ilv = Command::new(langur_bin())
+        .args(["-t", "4", "discover", "-x"])
+        .arg(&idx)
+        .args(["--fasta"])
+        .arg(&fa)
+        .args(["--stranded", "fr", "--min-reads", "3", "--interleaved", "-o"])
+        .arg(&ilv_sj)
+        .args(["--pas-out"])
+        .arg(&ilv_pas)
+        .arg(&ilv_p)
+        .output()
+        .expect("run discover interleaved file");
+    assert!(st_ilv.status.success(), "interleaved file discover failed: {}", String::from_utf8_lossy(&st_ilv.stderr));
+    assert_eq!(fs::read(&ilv_sj).unwrap(), ref_sj_bytes, "interleaved file .sj.tsv differed from separate R1/R2");
+    assert_eq!(fs::read(&ilv_pas).unwrap(), ref_pas_bytes, "interleaved file .pas.bed differed from separate R1/R2");
+
+    // 3. Interleaved FASTA piped via stdin (`--interleaved -`, matching `sracha --split interleaved --fasta -Z`) across -t 1 and -t 4
+    for t in ["1", "4"] {
+        let stdin_sj = dir.join(format!("stdin_t{t}.sj.tsv"));
+        let stdin_pas = dir.join(format!("stdin_t{t}.pas.bed"));
+        let mut child = Command::new(langur_bin())
+            .args(["-t", t, "discover", "-x"])
+            .arg(&idx)
+            .args(["--fasta"])
+            .arg(&fa)
+            .args(["--stranded", "fr", "--min-reads", "3", "--interleaved", "-o"])
+            .arg(&stdin_sj)
+            .args(["--pas-out"])
+            .arg(&stdin_pas)
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn discover stdin");
+        child.stdin.as_mut().unwrap().write_all(fa_ilv.as_bytes()).unwrap();
+        let out = child.wait_with_output().expect("wait discover stdin");
+        assert!(out.status.success(), "interleaved FASTA stdin (-t {t}) failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(fs::read(&stdin_sj).unwrap(), ref_sj_bytes, "interleaved FASTA stdin (-t {t}) .sj.tsv mismatch");
+        assert_eq!(fs::read(&stdin_pas).unwrap(), ref_pas_bytes, "interleaved FASTA stdin (-t {t}) .pas.bed mismatch");
+    }
+
+    // 4. Reject `--interleaved` paired with an explicit R2 argument
+    let st_bad = Command::new(langur_bin())
+        .args(["discover", "-x"])
+        .arg(&idx)
+        .args(["--fasta"])
+        .arg(&fa)
+        .args(["--interleaved", "-o"])
+        .arg(dir.join("bad.sj.tsv"))
+        .arg(&r1_p)
+        .arg(&r2_p)
+        .output()
+        .expect("run discover interleaved+R2 conflict");
+    assert!(!st_bad.status.success(), "--interleaved with explicit R2 must fail");
+
+    let _ = fs::remove_dir_all(&dir);
+}

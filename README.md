@@ -84,6 +84,7 @@ uvx marimo run --sandbox results/study/langur_report.py
 langur -t 16 index --fasta GRCh38.fa.gz --gtf GENCODE.gtf.gz -x human_grch38
 
 # Optional: BAM-free discovery of novel junctions, 6-36 bp microexons & PAS, then rebuild with --sj
+# (also supports `--interleaved -` for zero-disk `sracha --split interleaved --fasta -Z` pipes)
 langur -t 16 discover --batch samples.csv -x human_grch38.lidx \
   --fasta GRCh38.fa -o novel.sj.tsv --pas-out novel.pas.bed
 

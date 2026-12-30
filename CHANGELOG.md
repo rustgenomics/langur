@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.8.9
+
+Adds native `--interleaved` paired-end FASTQ/FASTA and stdin (`-`) streaming to `langur discover`, and switches `flate2` to the pure-Rust SIMD `zlib-rs` backend:
+* **`langur discover --interleaved` (`discover.rs`, `cmd_discover.rs`):** Exposes `DiscoverConfig::interleaved` and CLI `--interleaved` (matching `langur quant --interleaved -`), routing single-file or `"-"` stdin interleaved paired-end FASTQ/FASTA streams (such as `sracha fastq RUN.sra --split interleaved --fasta -Z | langur discover -x idx.lidx --fasta genome.fa --interleaved - -o out.sj.tsv`) directly through `PairedFastqReader::open_interleaved_with_force_gz` with zero external demux helpers or FIFOs and bit-identical `.sj.tsv` / `.pas.bed` output to separate `R1`/`R2` files. Rejects `--interleaved` combined with an explicit `R2` input and rejects multiple `"-"` stdin entries.
+* **Pure-Rust SIMD `zlib-rs` backend (`Cargo.toml`):** Switches `flate2` from `zlib-ng` to `1.1.11` with `features = ["zlib-rs", "runtime_detection"]` for runtime AVX2/NEON/CRC32 SIMD dispatch.
+
+---
+
 ## v1.8.8
 
 Refines cohort-wide D3 active-span 3'-UTR APA trimming in `langur delta` (`delta/apa.rs`; zero changes to `quant` or `.apa.gz` schemas):

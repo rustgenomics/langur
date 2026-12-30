@@ -109,6 +109,7 @@ Isoform  TpM  Read_Counts  Length  EffectiveLength
 
 ### `langur discover`
 - `-x <index.lidx>`, `--fasta <genome.fa[.gz]>`: Required base `.lidx` v2 index and matching reference genome FASTA (provide plain FASTA + `.fai` for `25×` faster parallel Pass 2).
+- `--interleaved`: Treat `<R1>` (or each single-file `--batch` entry) as interleaved paired-end FASTQ/FASTA (`R1`/`R2` alternating; pass `-` to stream directly from `sracha --split interleaved --fasta -Z` stdin with zero FIFOs).
 - `--batch <cohort.csv>`: Aggregate soft-clipped novel junctions (and optional `--pas-out` poly(A) cleavage sites) across a multi-sample cohort.
 - `--pas-out <discovered.pas.bed>`: Emit de novo poly(A)-clipped cleavage sites in PolyASite-2.0-compatible BED6+3 format (filtered for genomic A-rich internal priming and annotated with canonical `[-40,-10]` 12-hexamer motifs; use with `langur quant --pas <bed> --pas-merge-gtf`).
 - `--min-reads <3>`: Minimum aggregated supporting reads across the run.

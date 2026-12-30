@@ -140,6 +140,9 @@ pub struct DiscoverConfig {
     pub strand_mode: StrandMode,
     /// Whether mate 2 is reverse-complemented relative to mate 1 (default `true`).
     pub pair_is_rc: bool,
+    /// Treat single-file sample inputs (`r2: None`) as interleaved paired-end FASTQ/FASTA
+    /// (R1/R2 alternating; supports `"-"` stdin).
+    pub interleaved: bool,
     /// Force gzip decompression on FASTQ inputs.
     pub force_gz: bool,
     /// Suppress raw-3' soft-clips matching universal sequencing adapters or 2-color poly-G tails
@@ -166,6 +169,7 @@ impl Default for DiscoverConfig {
             flank_pad: 10_000,
             strand_mode: StrandMode::Auto,
             pair_is_rc: true,
+            interleaved: false,
             force_gz: false,
             adapter_rescue: true,
             chunk_size: 16_384,
@@ -2294,7 +2298,7 @@ fn spawn_discover_fastq_reader(
 fn scan_paired_fastq_files(
     idx: &MmapIndex,
     p1: &Path,
-    p2: &Path,
+    p2: Option<&Path>,
     mut strand_mode: StrandMode,
     cfg: &DiscoverConfig,
     s_idx: u32,
@@ -2312,7 +2316,7 @@ fn scan_paired_fastq_files(
     let (tx_pair, pair_rx) = mpsc::sync_channel::<Result<(FastqChunk, FastqChunk)>>(chan_cap);
     let t1 = spawn_core_paired_fastq_reader(
         p1.to_path_buf(),
-        Some(p2.to_path_buf()),
+        p2.map(Path::to_path_buf),
         cfg.force_gz,
         chunk_size,
         tx_pair,
@@ -6597,6 +6601,20 @@ fn discover_novel_features_with_ablation(
             "langur discover requires at least one FASTQ input".into(),
         ));
     }
+    if cfg.interleaved && samples.iter().any(|s| s.r2.is_some()) {
+        return Err(LangurError::InvalidParam(
+            "cannot combine --interleaved with an explicit R2 FASTQ input".into(),
+        ));
+    }
+    let stdin_count = samples
+        .iter()
+        .filter(|s| s.r1.as_os_str() == "-" || s.r2.as_deref().is_some_and(|p| p.as_os_str() == "-"))
+        .count();
+    if stdin_count > 1 {
+        return Err(LangurError::InvalidParam(
+            "stdin ('-') can only be used once per `langur discover` invocation".into(),
+        ));
+    }
     if cfg.min_samples > samples.len() {
         eprintln!(
             "langur discover: WARNING — --min-samples ({}) exceeds input sample count ({}); no features can pass.",
@@ -6632,7 +6650,23 @@ fn discover_novel_features_with_ablation(
             let (nm, nc, nr, np, _) = scan_paired_fastq_files(
                 idx,
                 &sample.r1,
-                r2,
+                Some(r2.as_path()),
+                cfg.strand_mode,
+                cfg,
+                s_idx,
+                &sharded,
+                cfg.discover_pas,
+                anchor_counters.as_ref(),
+            )?;
+            total_mates += nm;
+            total_clips += nc;
+            total_mate_rescued += nr;
+            total_polya_clips += np;
+        } else if cfg.interleaved {
+            let (nm, nc, nr, np, _) = scan_paired_fastq_files(
+                idx,
+                &sample.r1,
+                None,
                 cfg.strand_mode,
                 cfg,
                 s_idx,

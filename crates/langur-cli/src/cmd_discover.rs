@@ -31,7 +31,7 @@ pub struct DiscoverArgs {
     #[arg(long = "batch", conflicts_with_all = ["r1", "r2"], help_heading = "Inputs & Outputs")]
     pub batch: Option<PathBuf>,
 
-    /// Input FASTQ file (single-end or paired-end R1; omit when using --batch)
+    /// Input FASTQ/FASTA file (single-end, paired-end R1, or interleaved with --interleaved; pass '-' for stdin; omit when using --batch)
     pub r1: Option<PathBuf>,
 
     /// Optional paired-end R2 FASTQ file
@@ -64,6 +64,10 @@ pub struct DiscoverArgs {
     /// Mate 2 is on the same strand as Mate 1 (default: mate 2 is reverse-complemented)
     #[arg(long = "pair-same-strand", help_heading = "Library")]
     pub pair_same_strand: bool,
+
+    /// Input `<R1>` (or each single-file `--batch` entry) is interleaved paired-end FASTQ/FASTA (R1/R2 alternating; pass '-' to stream from stdin)
+    #[arg(long = "interleaved", help_heading = "Library")]
+    pub interleaved: bool,
 
     /// Force gzip decompression for FASTQ input(s) regardless of file extension
     #[arg(long = "force-gz", help_heading = "Library")]
@@ -111,7 +115,8 @@ pub fn run(mut args: DiscoverArgs) -> Result<()> {
                     .is_some_and(|s| s.starts_with("--stranded="))
             });
             let cand = PathBuf::from(&raw_val);
-            let looks_like_fastq_path = (cand.exists() && !cand.is_dir())
+            let looks_like_fastq_path = raw_val == "-"
+                || (cand.exists() && !cand.is_dir())
                 || raw_val.contains('/')
                 || raw_val.contains('\\')
                 || raw_val.ends_with(".fq")
@@ -144,6 +149,12 @@ pub fn run(mut args: DiscoverArgs) -> Result<()> {
         StrandMode::Auto
     };
 
+    if args.interleaved && args.r2.is_some() {
+        return Err(LangurError::InvalidParam(
+            "cannot combine --interleaved with a second <R2> FASTQ argument".into(),
+        ));
+    }
+
     let samples = if let Some(ref manifest) = args.batch {
         parse_discover_manifest(manifest)?
     } else {
@@ -171,6 +182,7 @@ pub fn run(mut args: DiscoverArgs) -> Result<()> {
         flank_pad: args.flank_pad,
         strand_mode,
         pair_is_rc: !args.pair_same_strand,
+        interleaved: args.interleaved,
         force_gz: args.force_gz,
         adapter_rescue: !args.no_adapter_rescue,
         ..Default::default()
