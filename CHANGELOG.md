@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.8.10
+
+Adds three opt-in, 100% backward-compatible output-compaction flags to `langur quant` (`QuantConfig`) for atlas-scale cohorts (cutting per-sample output disk by ~60–65% alongside `--gzip-level 6` while preserving exact `langur delta`/`annotate`/`report` parity):
+* **`--compact-psi` (`QuantConfig::compact_psi`, default `false`):** Emits `.` placeholders for `.psi.gz` columns 12–14 (`Inc_Paths`, `Exc_Paths`, `Edges`) on expressed events while preserving the exact 15-column lockstep `.psi.gz` schema (`langur delta` produces 100% byte-identical `.diff.gz` outputs).
+* **`--no-jnc` (`QuantConfig::emit_jnc`, default `true`):** Skips formatting and BGZF-compressing `<out>.jnc.gz` (unused by `langur delta`, `langur annotate`, `langur report`, and `cohort-qc`).
+* **`--no-isoform-tpm` (`QuantConfig::emit_isoform_tpm`, default `true`):** Skips formatting and BGZF-compressing `<out>.isoform.tpm.gz` (unused by `langur delta`, `langur annotate`, `langur report`, and `cohort-qc`).
+
+---
+
 ## v1.8.9
 
 Adds native `--interleaved` paired-end FASTQ/FASTA and stdin (`-`) streaming to `langur discover`, and switches `flate2` to the pure-Rust SIMD `zlib-rs` backend:

@@ -3426,3 +3426,198 @@ fn test_cli_discover_interleaved_fastq_and_fasta_stdin_parity() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_quant_compact_psi_no_jnc_no_isoform_tpm_and_delta_parity() {
+    use flate2::read::MultiGzDecoder;
+    use std::io::Read;
+
+    let dir = std::env::temp_dir().join(format!("langur_cli_compact_psi_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 3-exon cassette gene G1 (101..300, 501..600, 801..1000) so CE event is expressed in both groups
+    let mut seq = vec![b'C'; 2000];
+    let bases = *b"ACGT";
+    let mut x = 0x1234_5678_9ABC_DEF0_u64;
+    for b in &mut seq {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *b = bases[((x >> 32) & 3) as usize];
+    }
+    let seq_s = String::from_utf8(seq).unwrap();
+    let fa = dir.join("g.fa");
+    let gtf = dir.join("g.gtf");
+    let idx = dir.join("g.lidx");
+    fs::write(&fa, format!(">chr1\n{seq_s}\n")).unwrap();
+    fs::write(
+        &gtf,
+        "chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; gene_name \"COMP\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t501\t600\t.\t+\t.\tgene_id \"G1\"; gene_name \"COMP\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t801\t1000\t.\t+\t.\tgene_id \"G1\"; gene_name \"COMP\"; transcript_id \"T1\";\n\
+         chr1\tt\texon\t101\t300\t.\t+\t.\tgene_id \"G1\"; gene_name \"COMP\"; transcript_id \"T2\";\n\
+         chr1\tt\texon\t801\t1000\t.\t+\t.\tgene_id \"G1\"; gene_name \"COMP\"; transcript_id \"T2\";\n",
+    )
+    .unwrap();
+
+    let st_idx = Command::new(langur_bin())
+        .args(["index", "--fasta"])
+        .arg(&fa)
+        .args(["--gtf"])
+        .arg(&gtf)
+        .args(["-x"])
+        .arg(&idx)
+        .args(["-k", "13", "-w", "5", "--no-decoys"])
+        .output()
+        .expect("run index");
+    assert!(st_idx.status.success(), "index failed: {}", String::from_utf8_lossy(&st_idx.stderr));
+
+    let q80 = "I".repeat(80);
+    let r_inc1 = format!("{}{}", &seq_s[260..300], &seq_s[500..540]);
+    let r_inc2 = format!("{}{}", &seq_s[560..600], &seq_s[800..840]);
+    let r_exc = format!("{}{}", &seq_s[260..300], &seq_s[800..840]);
+
+    let make_fq = |n_inc: usize, n_exc: usize| -> String {
+        let mut s = String::new();
+        for i in 0..n_inc {
+            s.push_str(&format!("@inc1_{i}\n{r_inc1}\n+\n{q80}\n"));
+            s.push_str(&format!("@inc2_{i}\n{r_inc2}\n+\n{q80}\n"));
+        }
+        for i in 0..n_exc {
+            s.push_str(&format!("@exc_{i}\n{r_exc}\n+\n{q80}\n"));
+        }
+        s
+    };
+
+    let sample_specs = [
+        ("A1", 30, 5),
+        ("A2", 28, 7),
+        ("B1", 5, 30),
+        ("B2", 6, 29),
+    ];
+    let def_dir = dir.join("default");
+    let cmp_dir = dir.join("compact");
+    fs::create_dir_all(&def_dir).unwrap();
+    fs::create_dir_all(&cmp_dir).unwrap();
+
+    for (name, n_inc, n_exc) in sample_specs {
+        let fq_p = dir.join(format!("{name}.fq"));
+        fs::write(&fq_p, make_fq(n_inc, n_exc)).unwrap();
+
+        // Default run
+        let def_out = def_dir.join(name);
+        let st_def = Command::new(langur_bin())
+            .args(["-t", "2", "quant", "-x"])
+            .arg(&idx)
+            .args(["--stranded", "fr", "--no-qc", "-o"])
+            .arg(&def_out)
+            .arg(&fq_p)
+            .output()
+            .expect("run quant default");
+        assert!(st_def.status.success(), "default quant failed: {}", String::from_utf8_lossy(&st_def.stderr));
+        assert!(def_dir.join(format!("{name}.jnc.gz")).is_file());
+        assert!(def_dir.join(format!("{name}.isoform.tpm.gz")).is_file());
+
+        // Compact run (`--compact-psi --no-jnc --no-isoform-tpm --gzip-level 6`)
+        let cmp_out = cmp_dir.join(name);
+        let st_cmp = Command::new(langur_bin())
+            .args([
+                "-t", "4", "quant", "-x",
+            ])
+            .arg(&idx)
+            .args([
+                "--stranded", "fr", "--no-qc",
+                "--compact-psi", "--no-jnc", "--no-isoform-tpm", "--gzip-level", "6",
+                "-o",
+            ])
+            .arg(&cmp_out)
+            .arg(&fq_p)
+            .output()
+            .expect("run quant compact");
+        assert!(st_cmp.status.success(), "compact quant failed: {}", String::from_utf8_lossy(&st_cmp.stderr));
+        assert!(cmp_dir.join(format!("{name}.psi.gz")).is_file());
+        assert!(cmp_dir.join(format!("{name}.gene.tpm.gz")).is_file());
+        assert!(!cmp_dir.join(format!("{name}.jnc.gz")).exists(), "--no-jnc must omit .jnc.gz");
+        assert!(!cmp_dir.join(format!("{name}.isoform.tpm.gz")).exists(), "--no-isoform-tpm must omit .isoform.tpm.gz");
+    }
+
+    // Verify -t 1 == -t 4 determinism on compact mode AND inspect 15-col schema (`Inc_Paths`/`Exc_Paths`/`Edges` == `.`)
+    let cmp_t1 = dir.join("A1_t1");
+    let st_t1 = Command::new(langur_bin())
+        .args(["-t", "1", "quant", "-x"])
+        .arg(&idx)
+        .args([
+            "--stranded", "fr", "--no-qc",
+            "--compact-psi", "--no-jnc", "--no-isoform-tpm", "--gzip-level", "6",
+            "-o",
+        ])
+        .arg(&cmp_t1)
+        .arg(dir.join("A1.fq"))
+        .output()
+        .expect("run quant compact -t 1");
+    assert!(st_t1.status.success());
+    assert_eq!(
+        fs::read(dir.join("A1_t1.psi.gz")).unwrap(),
+        fs::read(cmp_dir.join("A1.psi.gz")).unwrap(),
+        "compact .psi.gz must be byte-identical across -t 1 and -t 4"
+    );
+
+    let mut psi_txt = String::new();
+    MultiGzDecoder::new(fs::File::open(cmp_dir.join("A1.psi.gz")).unwrap())
+        .read_to_string(&mut psi_txt)
+        .unwrap();
+    let mut saw_expressed = false;
+    for (li, line) in psi_txt.lines().enumerate() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        assert_eq!(cols.len(), 15, "compact .psi.gz line {li} must preserve 15 columns: {line}");
+        if li > 0 && cols[5] != "NA" {
+            saw_expressed = true;
+            assert_eq!(cols[11], ".", "compact Inc_Paths must be '.'");
+            assert_eq!(cols[12], ".", "compact Exc_Paths must be '.'");
+            assert_eq!(cols[13], ".", "compact Edges must be '.'");
+            assert!(cols[14].parse::<f64>().is_ok(), "Inf_Var col 15 must remain numeric");
+        }
+    }
+    assert!(saw_expressed, "expected at least one expressed event in compact .psi.gz");
+
+    // Verify `langur delta` produces 100% byte-identical `.diff.gz` from compact vs default `.psi.gz`!
+    let def_diff = dir.join("def_delta");
+    let cmp_diff = dir.join("cmp_delta");
+    for (src_dir, out_p) in [(&def_dir, &def_diff), (&cmp_dir, &cmp_diff)] {
+        let a_list = format!(
+            "{},{}",
+            src_dir.join("A1.psi.gz").display(),
+            src_dir.join("A2.psi.gz").display()
+        );
+        let b_list = format!(
+            "{},{}",
+            src_dir.join("B1.psi.gz").display(),
+            src_dir.join("B2.psi.gz").display()
+        );
+        let st_d = Command::new(langur_bin())
+            .args(["-t", "2", "delta", "-a", &a_list, "-b", &b_list, "-r", "5", "-s", "2", "-o"])
+            .arg(out_p)
+            .output()
+            .expect("run delta");
+        assert!(st_d.status.success(), "delta failed: {}", String::from_utf8_lossy(&st_d.stderr));
+    }
+    let read_gz = |p: std::path::PathBuf| -> String {
+        let mut s = String::new();
+        MultiGzDecoder::new(fs::File::open(p).unwrap())
+            .read_to_string(&mut s)
+            .unwrap();
+        s
+    };
+    let def_diff_txt = read_gz(dir.join("def_delta.diff.gz"));
+    let cmp_diff_txt = read_gz(dir.join("cmp_delta.diff.gz"));
+    assert_eq!(
+        def_diff_txt, cmp_diff_txt,
+        "langur delta output must be identical on --compact-psi vs default .psi.gz"
+    );
+    assert_eq!(
+        fs::read(dir.join("def_delta.diff.gz")).unwrap(),
+        fs::read(dir.join("cmp_delta.diff.gz")).unwrap(),
+        "langur delta .diff.gz must be byte-for-byte identical on --compact-psi vs default"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -50,6 +50,19 @@ pub struct QuantArgs {
     #[arg(long = "gzip-level", default_value_t = 1, help_heading = "Inputs & Outputs")]
     pub gzip_level: u32,
 
+    /// Emit `.` placeholders for `.psi.gz` columns 12-14 (`Inc_Paths`, `Exc_Paths`, `Edges`) on
+    /// expressed events while preserving the exact 15-column lockstep schema for `delta`/`annotate`/`report`
+    #[arg(long = "compact-psi", default_value_t = false, help_heading = "Inputs & Outputs")]
+    pub compact_psi: bool,
+
+    /// Skip writing `<out>.jnc.gz` splice-junction table (unused by `delta`, `annotate`, `cohort-qc`)
+    #[arg(long = "no-jnc", default_value_t = false, help_heading = "Inputs & Outputs")]
+    pub no_jnc: bool,
+
+    /// Skip writing `<out>.isoform.tpm.gz` transcript-level TPM table (unused by `delta`, `annotate`, `cohort-qc`)
+    #[arg(long = "no-isoform-tpm", default_value_t = false, help_heading = "Inputs & Outputs")]
+    pub no_isoform_tpm: bool,
+
     /// Library strandedness: auto (default), fr, rf, or unstranded (bare --stranded sets fr)
     #[arg(
         long = "stranded",
@@ -326,6 +339,9 @@ pub fn run(mut args: QuantArgs) -> Result<()> {
         events: event_cfg,
         apa: apa_cfg,
         gzip_level: args.gzip_level,
+        compact_psi: args.compact_psi,
+        emit_jnc: !args.no_jnc,
+        emit_isoform_tpm: !args.no_isoform_tpm,
         db_path: args.db.clone(),
         enable_builtin_qc: !args.no_qc && args.db.is_none(),
         ..Default::default()

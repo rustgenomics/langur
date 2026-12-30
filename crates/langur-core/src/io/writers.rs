@@ -102,8 +102,8 @@ pub const PSI_GZ_HEADER: &[u8] = b"Gene\tNode\tCoord\tStrand\tType\tPsi\tCI_Widt
 pub const PSI_GZ_CHUNK_SIZE: usize = 2048;
 
 #[inline]
-fn format_psi_chunk(idx: &MmapIndex, chunk: &[EventRecord]) -> Vec<u8> {
-    let mut buf = String::with_capacity(chunk.len() * 128);
+fn format_psi_chunk(idx: &MmapIndex, chunk: &[EventRecord], compact_psi: bool) -> Vec<u8> {
+    let mut buf = String::with_capacity(chunk.len() * if compact_psi { 80 } else { 128 });
     for ev in chunk {
         let gname = idx.get_str(idx.genes()[ev.gene_id as usize].gene_id);
         let chrom = idx.get_str(idx.chroms()[ev.chrom_id as usize].name);
@@ -123,12 +123,16 @@ fn format_psi_chunk(idx: &MmapIndex, chunk: &[EventRecord]) -> Vec<u8> {
                     "{psi:.4}\t{width:.4}\t{lo:.4},{hi:.4}\t{:.1}\tK{}\t{:.3}\t",
                     ev.total_reads, ev.complexity, ev.entropy
                 );
-                write_path_list(&mut buf, &ev.inc_paths);
-                buf.push('\t');
-                write_path_list(&mut buf, &ev.exc_paths);
-                buf.push('\t');
-                write_edge_list(&mut buf, &ev.edges);
-                let _ = writeln!(buf, "\t{iv:.6e}");
+                if compact_psi {
+                    let _ = writeln!(buf, ".\t.\t.\t{iv:.6e}");
+                } else {
+                    write_path_list(&mut buf, &ev.inc_paths);
+                    buf.push('\t');
+                    write_path_list(&mut buf, &ev.exc_paths);
+                    buf.push('\t');
+                    write_edge_list(&mut buf, &ev.edges);
+                    let _ = writeln!(buf, "\t{iv:.6e}");
+                }
             }
             _ => {
                 buf.push_str("NA\tNA\tNA\t0.0\tK0\t0.000\tNA\tNA\tNA\tNA\n");
@@ -143,6 +147,7 @@ fn format_psi_chunk(idx: &MmapIndex, chunk: &[EventRecord]) -> Vec<u8> {
 pub struct StreamingPsiGzWriter {
     gz: StreamingParallelGzWriter,
     pending: Vec<EventRecord>,
+    compact_psi: bool,
 }
 
 impl StreamingPsiGzWriter {
@@ -151,6 +156,14 @@ impl StreamingPsiGzWriter {
     }
 
     pub fn create_with_compression(path: &Path, compression: Compression) -> Result<Self> {
+        Self::create_with_options(path, compression, false)
+    }
+
+    pub fn create_with_options(
+        path: &Path,
+        compression: Compression,
+        compact_psi: bool,
+    ) -> Result<Self> {
         Ok(Self {
             gz: StreamingParallelGzWriter::create_with_compression(
                 path,
@@ -158,12 +171,23 @@ impl StreamingPsiGzWriter {
                 compression,
             )?,
             pending: Vec::new(),
+            compact_psi,
         })
     }
 
     /// Format a slice of `EventRecord`s into TSV bytes (worker-thread friendly).
     pub fn format_events_bytes(idx: &MmapIndex, events: &[EventRecord]) -> Vec<u8> {
-        format_psi_chunk(idx, events)
+        format_psi_chunk(idx, events, false)
+    }
+
+    /// Format a slice of `EventRecord`s into TSV bytes, optionally emitting `.` placeholders
+    /// for columns 12–14 (`Inc_Paths`, `Exc_Paths`, `Edges`) when `compact_psi` is `true`.
+    pub fn format_events_bytes_compact(
+        idx: &MmapIndex,
+        events: &[EventRecord],
+        compact_psi: bool,
+    ) -> Vec<u8> {
+        format_psi_chunk(idx, events, compact_psi)
     }
 
     /// Append already-formatted TSV bytes in deterministic gene order directly to BGZF on the
@@ -187,14 +211,16 @@ impl StreamingPsiGzWriter {
         if full_chunks >= target_chunks {
             let flush_n = full_chunks * PSI_GZ_CHUNK_SIZE;
             if full_chunks >= 2 && rayon::current_num_threads() > 1 {
+                let compact = self.compact_psi;
                 let chunks: Vec<&[EventRecord]> =
                     self.pending[..flush_n].chunks(PSI_GZ_CHUNK_SIZE).collect();
                 self.gz
-                    .write_blocks_parallel(&chunks, |c| format_psi_chunk(idx, c))?;
+                    .write_blocks_parallel(&chunks, |c| format_psi_chunk(idx, c, compact))?;
             } else {
+                let compact = self.compact_psi;
                 for chunk in self.pending[..flush_n].chunks(PSI_GZ_CHUNK_SIZE) {
                     self.gz
-                        .write_block_serial(chunk, |c| format_psi_chunk(idx, c))?;
+                        .write_block_serial(chunk, |c| format_psi_chunk(idx, c, compact))?;
                 }
             }
             if flush_n == self.pending.len() {
@@ -208,19 +234,20 @@ impl StreamingPsiGzWriter {
 
     pub fn finish(mut self, idx: &MmapIndex) -> Result<()> {
         if !self.pending.is_empty() {
+            let compact = self.compact_psi;
             if rayon::current_num_threads() > 1 && self.pending.len() > PSI_GZ_CHUNK_SIZE {
                 let chunks: Vec<&[EventRecord]> =
                     self.pending.chunks(PSI_GZ_CHUNK_SIZE).collect();
                 self.gz
-                    .write_blocks_parallel(&chunks, |c| format_psi_chunk(idx, c))?;
+                    .write_blocks_parallel(&chunks, |c| format_psi_chunk(idx, c, compact))?;
             } else if rayon::current_num_threads() > 1 {
                 let slice: &[EventRecord] = &self.pending;
                 self.gz
-                    .write_blocks_parallel(&[slice], |c| format_psi_chunk(idx, c))?;
+                    .write_blocks_parallel(&[slice], |c| format_psi_chunk(idx, c, compact))?;
             } else {
                 let slice: &[EventRecord] = &self.pending;
                 self.gz
-                    .write_block_serial(slice, |c| format_psi_chunk(idx, c))?;
+                    .write_block_serial(slice, |c| format_psi_chunk(idx, c, compact))?;
             }
             self.pending.clear();
         }
@@ -246,7 +273,7 @@ pub fn write_psi_gz_with_compression(
         compression,
     )?;
     let slices: Vec<&[EventRecord]> = events.chunks(PSI_GZ_CHUNK_SIZE).collect();
-    gz.write_blocks_parallel(&slices, |c| format_psi_chunk(idx, c))?;
+    gz.write_blocks_parallel(&slices, |c| format_psi_chunk(idx, c, false))?;
     gz.finish()
 }
 

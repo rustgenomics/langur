@@ -617,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "langur"
-version = "1.8.9"
+version = "1.8.10"
 dependencies = [
  "clap",
  "flate2",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "langur-core"
-version = "1.8.9"
+version = "1.8.10"
 dependencies = [
  "bytemuck",
  "crc32fast",

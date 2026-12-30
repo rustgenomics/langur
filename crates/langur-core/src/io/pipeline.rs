@@ -70,6 +70,14 @@ pub struct QuantConfig {
     /// `.jnc.gz`, `.map.gz`, and `.apa.gz` (`0..=9`; default `1` = `flate2::Compression::fast()`).
     /// Values `> 9` are clamped to `9`; `0` writes valid uncompressed RFC 1952 gzip blocks.
     pub gzip_level: u32,
+    /// When `true`, emit `.` placeholders for columns 12–14 (`Inc_Paths`, `Exc_Paths`, `Edges`)
+    /// on expressed `.psi.gz` rows while preserving the exact 15-column lockstep schema for
+    /// `langur delta`, `langur annotate`, and `langur report` (default `false`).
+    pub compact_psi: bool,
+    /// Emit `<out_prefix>.jnc.gz` splice-junction table (default `true`; opt out via `--no-jnc`).
+    pub emit_jnc: bool,
+    /// Emit `<out_prefix>.isoform.tpm.gz` transcript-level TPM table (default `true`; opt out via `--no-isoform-tpm`).
+    pub emit_isoform_tpm: bool,
     /// Optional companion annotation DB (`.gann` / `.lann` / `.sann`) enabling full forensic QC
     /// (cell-line authentication, reference-free contamination estimation, unmapped microbial/vector screening,
     /// RNA genetic sex QC, and `.fp_sites.tsv.gz`/`.qc.tsv` emission). Overrides `enable_builtin_qc`.
@@ -101,6 +109,9 @@ impl Default for QuantConfig {
             chunk_size: 16384,
             chunks_per_wave: 32,
             gzip_level: 1,
+            compact_psi: false,
+            emit_jnc: true,
+            emit_isoform_tpm: true,
             db_path: None,
             enable_builtin_qc: false,
         }
@@ -2352,9 +2363,11 @@ fn finish_quant_from_counts_inner(
     ev_cfg.min_overhang = cfg.align.min_novel_overhang;
 
     let gz_compression = Compression::new(cfg.gzip_level.min(9));
+    let compact_psi = cfg.compact_psi;
     let prefix = cfg.out_prefix.to_string_lossy();
     let psi_path = PathBuf::from(format!("{prefix}.psi.gz"));
-    let mut psi_writer = StreamingPsiGzWriter::create_with_compression(&psi_path, gz_compression)?;
+    let mut psi_writer =
+        StreamingPsiGzWriter::create_with_options(&psi_path, gz_compression, compact_psi)?;
     let mut psi_write_secs = 0.0f64;
     let ev_summary = stream_all_events_formatted(
         idx,
@@ -2362,7 +2375,7 @@ fn finish_quant_from_counts_inner(
         &final_edges,
         &final_double_jnc,
         &ev_cfg,
-        |evs| StreamingPsiGzWriter::format_events_bytes(idx, evs),
+        |evs| StreamingPsiGzWriter::format_events_bytes_compact(idx, evs, compact_psi),
         |bytes| {
             let tw = Instant::now();
             psi_writer.write_formatted_bytes(bytes)?;
@@ -2493,23 +2506,29 @@ fn finish_quant_from_counts_inner(
         let index_label_ref = &cfg.index_label;
         let out_prefix_ref = &cfg.out_prefix;
 
+        let emit_isoform_tpm = cfg.emit_isoform_tpm;
+        let emit_jnc = cfg.emit_jnc;
         rayon::scope(|s| {
             s.spawn(|_| {
                 r_gtpm =
                     write_gene_tpm_gz_with_compression(&g_tpm_path, idx, vbem_ref, gz_compression);
             });
-            s.spawn(|_| {
-                r_itpm = write_isoform_tpm_gz_with_compression(
-                    &i_tpm_path,
-                    idx,
-                    vbem_ref,
-                    gz_compression,
-                );
-            });
-            s.spawn(|_| {
-                r_jnc =
-                    write_jnc_gz_with_compression(&jnc_path, idx, fedges_ref, gz_compression);
-            });
+            if emit_isoform_tpm {
+                s.spawn(|_| {
+                    r_itpm = write_isoform_tpm_gz_with_compression(
+                        &i_tpm_path,
+                        idx,
+                        vbem_ref,
+                        gz_compression,
+                    );
+                });
+            }
+            if emit_jnc {
+                s.spawn(|_| {
+                    r_jnc =
+                        write_jnc_gz_with_compression(&jnc_path, idx, fedges_ref, gz_compression);
+                });
+            }
             s.spawn(|_| {
                 r_map = write_map_gz_with_compression(
                     &map_path,
@@ -2548,8 +2567,12 @@ fn finish_quant_from_counts_inner(
         }
     } else {
         write_gene_tpm_gz_with_compression(&g_tpm_path, idx, &vbem_final, gz_compression)?;
-        write_isoform_tpm_gz_with_compression(&i_tpm_path, idx, &vbem_final, gz_compression)?;
-        write_jnc_gz_with_compression(&jnc_path, idx, &final_edges, gz_compression)?;
+        if cfg.emit_isoform_tpm {
+            write_isoform_tpm_gz_with_compression(&i_tpm_path, idx, &vbem_final, gz_compression)?;
+        }
+        if cfg.emit_jnc {
+            write_jnc_gz_with_compression(&jnc_path, idx, &final_edges, gz_compression)?;
+        }
         write_map_gz_with_compression(
             &map_path,
             &cfg.index_label,
